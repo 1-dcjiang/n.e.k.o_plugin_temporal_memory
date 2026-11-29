@@ -11,7 +11,7 @@
 - 召回行为：`suspected` 条目保持 `active` 照常召回，仅附「跨层待核对」提示，不进 pending；批量扫描默认只读，是否回写 `suspected` 由 `cross_check_mark_suspected` 控制。
 - 测试：新增 `tests/test_cross_layer.py` 13 项，覆盖规则命中、原话层只读、三分支、v5 迁移、导出旁表、撤销；全量 306 项（305 passed + 1 skipped），`ruff check` 通过。
 - 已知边界：旁表行与替代链的撤销恢复未纳入 `undo_last`（快照只覆盖行字段）；`cross_check_model_assist` 为预留开关，后端暂未接模型复核；不做自动裁决、自动合并、回写原话层、向量检索、云同步与被动注入。
-- 版本 0.7.0。
+- 版本 0.7.0（已发布 GitHub Release `v0.7.0`；Market 待同步）。
 
 ## 0.6.4（A1825 增量深审修复）
 

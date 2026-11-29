@@ -345,4 +345,4 @@
 - 配置：`cross_check_on_write`、`cross_check_on_recall`、`cross_check_mark_suspected`、`cross_check_model_assist`（预留）、`cross_check_align_sim`、`cross_check_window_days`。
 - 边界：`suspected` 保持 active 照常召回、附提示、不进 pending；批量扫描默认只读；不自动裁决/合并/回写原话层/向量检索/云同步/被动注入；旁表行与替代链撤销未纳入 `undo_last`。
 - 验收：`tests/test_cross_layer.py` 13 项；全量 306 项（305 passed + 1 skipped）；`ruff check` 通过。
-- 版本 0.7.0。
+- 版本 0.7.0（已发布 GitHub Release `v0.7.0`；Market 待同步）。
