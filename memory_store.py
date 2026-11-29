@@ -1558,7 +1558,10 @@ class MemoryStore:
         return [str(item) for item in data if str(item).strip()]
 
     def cross_layer_candidates(self) -> dict[str, list[dict[str, Any]]]:
-        """登记层(manual)活跃行 + 原话层(chat_turn)活跃行 + 近期工作记忆。只读。"""
+        """登记层(manual)活跃行 + 原话层(chat_turn)活跃行 + 近期工作记忆。只读。
+
+        已裁决（resolved/conflicting）的登记行不再作为待核对候选，避免重扫翻回。
+        """
         manual: list[dict[str, Any]] = []
         quotes: list[dict[str, Any]] = []
         with self._lock, self._session() as conn:
@@ -1567,13 +1570,18 @@ class MemoryStore:
                         f"SELECT * FROM {table} WHERE status IN ('active', 'pending')").fetchall():
                     item = dict(row)
                     item['_table'] = table
-                    (manual if item.get('source_kind') == 'manual' else quotes).append(item)
+                    if item.get('source_kind') == 'manual':
+                        if item.get('conflict_status') not in ('resolved', 'conflicting'):
+                            manual.append(item)
+                    else:
+                        quotes.append(item)
             working = [dict(r) for r in conn.execute(
                 'SELECT id, ts, role, content FROM wm '
                 'ORDER BY id DESC LIMIT 20').fetchall()]
-        return {'manual': manual, 'quotes': quotes, 'working': list(reversed(working))}
+        return {'manual': manual[:500], 'quotes': quotes[:500],
+                'working': list(reversed(working))}
 
-    def cross_status_items(self, statuses: Iterable[str] = ('suspected', 'conflicting'),
+    def cross_status_items(self, statuses: Iterable[str] = ('suspected',),
                            limit: int = 120) -> list[dict[str, Any]]:
         wanted = tuple(statuses)
         out: list[dict[str, Any]] = []

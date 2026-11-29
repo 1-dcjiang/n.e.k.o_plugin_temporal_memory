@@ -208,6 +208,9 @@ export default function TemporalMemorySettings(
   const orphanPendingTruncated = Boolean(props.state?.orphan_pending_truncated)
   const crossConflicts = props.state?.cross_conflicts || []
   const crossConflictsTruncated = Boolean(props.state?.cross_conflicts_truncated)
+  const crossItems = (crossConflicts.length > 0
+    ? crossConflicts
+    : (crossScan as MemoryItem[]))
   const workingMemory = props.state?.working_memory || []
   const unloaded = props.state?.unloaded_databases || []
   const pendingAlertDays = Number(props.state?.pending_alert_days ?? 7) || 7
@@ -242,6 +245,9 @@ export default function TemporalMemorySettings(
   )
   const [crossModelAssist, setCrossModelAssist] = props.useLocalState(
     "crossModelAssist", () => Boolean(config.cross_check_model_assist ?? false),
+  )
+  const [crossScan, setCrossScan] = props.useLocalState(
+    "crossScan", () => [] as Array<Record<string, unknown>>,
   )
   const [openId, setOpenId] = props.useLocalState("openId", () => "")
   const [notice, setNotice] = props.useLocalState("notice", () => "")
@@ -337,6 +343,11 @@ export default function TemporalMemorySettings(
       decision,
       character: item.character ?? "",
     })
+  }
+
+  async function scanCross() {
+    const payload: any = await act("cross_check_scan", {})
+    setCrossScan(payload?.candidates ?? [])
   }
 
   async function exportJson() {
@@ -789,50 +800,51 @@ export default function TemporalMemorySettings(
           </Card>
         )}
 
-        {crossConflicts.length > 0 && (
-          <Card title={t("ui.cross.title")}>
-            <Stack>
-              <Inline align="center" justify="space-between">
-                <Text>{t("ui.cross.hint")}</Text>
-                <Button tone="default" onClick={() => act("cross_check_scan", {})}>
-                  {t("ui.cross.scan")}
-                </Button>
-              </Inline>
-              {crossConflictsTruncated && (
-                <Alert tone="warning">
-                  {t("ui.cross.truncated")}
-                </Alert>
-              )}
-              {crossConflicts.map((item) => (
-                <Card
-                  key={`${item.character || ""}:${item.table || ""}:${item.id}`}
-                  title={`${t(KIND_LABEL_KEY[item.kind || ""] || "ui.common.memory")} | ${shortTime(item)}`}
-                >
-                  <Stack>
-                    <Text>{item.text}</Text>
-                    <Inline align="center" justify="space-between">
-                      <StatusBadge
-                        tone="warning"
-                        label={t(CROSS_STATUS_KEY[item.conflict_status || ""] || "ui.common.unknown")}
-                      />
-                      <Inline>
-                        <Button tone="primary" onClick={() => resolveCross(item, "manual")}>
-                          {t("ui.cross.adopt_manual")}
-                        </Button>
-                        <Button tone="default" onClick={() => resolveCross(item, "quote")}>
-                          {t("ui.cross.adopt_quote")}
-                        </Button>
-                        <Button tone="default" onClick={() => resolveCross(item, "both")}>
-                          {t("ui.cross.keep_both")}
-                        </Button>
-                      </Inline>
+        <Card title={t("ui.cross.title")}>
+          <Stack>
+            <Inline align="center" justify="space-between">
+              <Text>{t("ui.cross.hint")}</Text>
+              <Button tone="default" onClick={scanCross}>
+                {t("ui.cross.scan")}
+              </Button>
+            </Inline>
+            {crossConflictsTruncated && (
+              <Alert tone="warning">
+                {t("ui.cross.truncated")}
+              </Alert>
+            )}
+            {crossItems.length === 0 && (
+              <Text>{t("ui.cross.scan_empty")}</Text>
+            )}
+            {crossItems.map((item) => (
+              <Card
+                key={`${item.character || ""}:${item.table || ""}:${item.id}`}
+                title={`${t(KIND_LABEL_KEY[item.kind || ""] || "ui.common.memory")} | ${shortTime(item)}`}
+              >
+                <Stack>
+                  <Text>{item.text}</Text>
+                  <Inline align="center" justify="space-between">
+                    <StatusBadge
+                      tone="warning"
+                      label={t(CROSS_STATUS_KEY[item.conflict_status || ""] || "ui.common.unknown")}
+                    />
+                    <Inline>
+                      <Button tone="primary" onClick={() => resolveCross(item, "manual")}>
+                        {t("ui.cross.adopt_manual")}
+                      </Button>
+                      <Button tone="default" onClick={() => resolveCross(item, "quote")}>
+                        {t("ui.cross.adopt_quote")}
+                      </Button>
+                      <Button tone="default" onClick={() => resolveCross(item, "both")}>
+                        {t("ui.cross.keep_both")}
+                      </Button>
                     </Inline>
-                  </Stack>
-                </Card>
-              ))}
-            </Stack>
-          </Card>
-        )}
+                  </Inline>
+                </Stack>
+              </Card>
+            ))}
+          </Stack>
+        </Card>
 
         {workingMemory.length > 0 && (
           <Card title={t("ui.working.title")}>

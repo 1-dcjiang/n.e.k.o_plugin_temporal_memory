@@ -478,8 +478,12 @@ def extract_semantics(text: str, limit: int = 3, min_chars: int = 8,
 # 登记事实层(manual) 与原话证据层(chat_turn) 的纯规则比对；零模型调用。
 # 原则：宁可漏报不误报，不相干两条不硬凑成矛盾。
 
-_LOCATION_PATTERN = re.compile(
-    r'(?:放在?|塞[进到去]?|改放[到去]?|收在?|藏在?|放在?|在)([^，,。；;！!？?]{1,14})')
+_LOCATION_PLACE_VERBS = re.compile(
+    r'(?:放在?|塞[进到去]?|改放[到去]?|收在?|藏在?|位于|住在|工作在)')
+# 地点短语在动作/活动词处截断，避免把「在家学习 Python」抓成「家学习python」。
+_LOCATION_STOP = re.compile(
+    r'(学习|写|开会|出差|吃饭|吃|看|玩|做|买|去|工作|上课|打球|散步|'
+    r'跑步|休息|聊天|看书|加班|聚会|健身|跑步)')
 _KNOWN_TIME_CUES = re.compile(
     r'明天|下周|下周|后天|昨天|今天|上周|周末|下个月|下个月|明年|去年|月底|周一|周二|周三|周四|周五|周六|周日')
 _EXACT_TIME_PATTERN = re.compile(r'\d{4}\s*年|\d{1,2}\s*月\s*\d{1,2}\s*日|周[一二三四五六日天]')
@@ -496,7 +500,7 @@ def _cross_object(text: str) -> str:
     match = _DECISION_PATTERN.search(text)
     if match:
         return match.group(1)
-    location = _LOCATION_PATTERN.search(text)
+    location = _LOCATION_PLACE_VERBS.search(text)
     if location:
         head = text[:location.start()].strip('我本人的')
         return head
@@ -504,8 +508,14 @@ def _cross_object(text: str) -> str:
 
 
 def _cross_location(text: str) -> str:
-    match = _LOCATION_PATTERN.search(text)
-    return compact_text(match.group(1)) if match else ''
+    match = _LOCATION_PLACE_VERBS.search(text)
+    if not match:
+        return ''
+    tail = text[match.end():]
+    stop = _LOCATION_STOP.search(tail)
+    if stop:
+        tail = tail[:stop.start()]
+    return compact_text(tail[:6])
 
 
 def parse_slot(text: str) -> dict[str, Any]:
@@ -538,7 +548,7 @@ def cross_align(left: str, right: str, *, threshold: float = 0.5,
     location_match = bool(lp['location'] and rp['location']
                           and lp['location'] == rp['location'])
     if not (sim >= threshold or object_sim >= threshold
-            or (shared_bigrams and sim >= 0.25) or location_match):
+            or (shared_bigrams and sim >= 0.35) or location_match):
         return None
     time_near = True
     if left_ts and right_ts:
@@ -564,8 +574,11 @@ def cross_conflict(left: str, right: str, *, threshold: float = 0.5,
     if align is None or not align['time_near']:
         return None
     lp, rp = align['left'], align['right']
+    object_aligned = bool(lp['object'] and rp['object']
+                          and align['object_similarity'] >= 0.5)
     slot = ''
-    if lp['attitude'] and rp['attitude'] and lp['attitude'] != rp['attitude']:
+    if (lp['attitude'] and rp['attitude'] and lp['attitude'] != rp['attitude']
+            and object_aligned):
         slot = 'attitude'
     elif lp['location'] and rp['location'] and lp['location'] != rp['location']:
         slot = 'location'

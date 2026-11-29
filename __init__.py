@@ -776,7 +776,7 @@ class TemporalMemoryPlugin(NekoPluginBase):
     @plugin_entry(
         id='cross_check_scan',
         name='扫描登记层与原话层分歧',
-        description='批量对照登记事实与原话证据，列出疑似矛盾；默认只读，是否回写待核对标记由设置决定。',
+        description='批量对照登记事实与原话证据，列出疑似矛盾；不回写待核对状态，引用台账随命中落库，是否标 suspected 由设置决定。',
         input_schema={
             'type': 'object',
             'properties': {
@@ -852,6 +852,12 @@ class TemporalMemoryPlugin(NekoPluginBase):
                 return Err(SdkError('原话证据层条目不可裁决'))
             if reason == 'no_quote':
                 return Err(SdkError('找不到可采信的原话证据'))
+            if reason == 'hypothesis_quote':
+                return Err(SdkError('这条是假设/角色扮演台词，不能采信为事实'))
+            if reason == 'already_decided':
+                return Err(SdkError('这条分歧已经裁决过，不能重复处理'))
+            if reason == 'remember_failed':
+                return Err(SdkError('按原话生成新条目失败，旧条未归档'))
             return Err(SdkError('没有找到这条跨层分歧'))
         except Exception as exc:
             self.logger.warning('跨层裁决失败: %s', exc)

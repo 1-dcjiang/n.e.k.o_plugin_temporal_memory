@@ -199,3 +199,136 @@ def test_undo_reverts_cross_status(engine):
     assert undone['ok'] is True
     restored = engine.store.get_memory('anchors', anchor['id'])
     assert restored['conflict_status'] == 'none'
+
+
+# ---------------------------------------------------------------- A1896 回归
+
+def test_hypothesis_working_turn_not_checked(engine):
+    """角色扮演/假设台词进过工作记忆，但不参与跨层比对。"""
+    engine.observe('假设我讨厌咖啡', ts=1000, source_event_id='evt-h1')
+    result = engine.remember('我喜欢喝咖啡', ts=1001)
+    cross_hits = result.get('cross_conflicts') or []
+    assert not cross_hits, '假设句不该被当成原话证据判成分歧'
+
+
+def test_decided_row_not_rechecked(engine):
+    """已裁决（resolved）的行重扫不会被翻回 suspected，也不重复开旁表。"""
+    engine.observe('钥匙我塞第二个抽屉了', ts=1000, source_event_id='evt-h2')
+    result = engine.remember('钥匙放在玄关蓝抽屉里', ts=1001)
+    anchor = result['anchor']
+    engine.cross_check_all()
+    engine.resolve_cross('anchors', anchor['id'], 'manual')
+    before = len(engine.store.get_clarifications('anchors', anchor['id']))
+
+    rescan = engine.cross_check_all()
+    assert rescan['reported'] == 0
+    row = engine.store.get_memory('anchors', anchor['id'])
+    assert row['conflict_status'] == 'resolved'
+    after = len(engine.store.get_clarifications('anchors', anchor['id']))
+    assert after == before
+
+    again = engine.resolve_cross('anchors', anchor['id'], 'both')
+    assert again['ok'] is False and again['reason'] == 'already_decided'
+
+
+def test_conflicting_not_listed_as_pending_card(engine):
+    """「都保留」的 conflicting 行不再出现在待核对卡片列表里。"""
+    engine.observe('钥匙我塞第二个抽屉了', ts=1000, source_event_id='evt-h3')
+    result = engine.remember('钥匙放在玄关蓝抽屉里', ts=1001)
+    anchor = result['anchor']
+    engine.cross_check_all()
+    engine.resolve_cross('anchors', anchor['id'], 'both')
+    listed = engine.store.cross_status_items()
+    assert not any(item['id'] == anchor['id'] for item in listed)
+
+
+def test_preference_different_object_not_conflict():
+    """喜欢咖啡 vs 不喜欢茶：对象不同，不能只凭极性相反判矛盾。"""
+    from temporal_memory import scoring
+    assert scoring.cross_conflict('我喜欢喝咖啡', '我不喜欢喝茶') is None
+
+
+def test_location_clause_not_conflict():
+    """在家学习 Python vs 在家写论文：地点被子句带偏，不应判地点冲突。"""
+    from temporal_memory import scoring
+    assert scoring.cross_conflict('我在家学习 Python', '我在家写论文') is None
+
+
+def test_preference_same_object_opposite_attitude_still_hits():
+    """同对象异极性仍应命中（回归：收紧对象对齐后不能把真矛盾漏掉）。"""
+    from temporal_memory import scoring
+    conflict = scoring.cross_conflict('我喜欢咖啡', '我不喜欢咖啡')
+    assert conflict is not None and conflict['slot'] == 'attitude'
+
+
+def test_recall_notice_gated_by_setting(engine):
+    """cross_check_on_recall=false 时，渲染不附跨层待核对提示。"""
+    anchor = engine.store.add_anchor(
+        summary='待核对条目', quote='我的学号是 2614401064', ts=1000,
+        source_kind='manual', status='active')
+    engine.store.set_cross_status(
+        'anchors', anchor['id'], conflict_status='suspected',
+        record_revision=False)
+    anchor = engine.store.get_memory('anchors', anchor['id'])
+    from temporal_memory import retrieval
+    on = retrieval._render_anchor(anchor, show_cross_notice=True)
+    off = retrieval._render_anchor(anchor, show_cross_notice=False)
+    assert '跨层待核对' in on
+    assert '跨层待核对' not in off
+    engine.store.delete_permanent('anchors', anchor['id'])
+
+
+def test_quote_branch_rejects_hypothesis_quote(engine):
+    """采信原话分支拒绝假设/角色扮演台词；旧条不被归档。"""
+    engine.observe('假设我讨厌咖啡', ts=1000, source_event_id='evt-h4')
+    wm = engine.store.recent_turns(50)
+    wm_turn = next(t for t in wm if t['role'] == '用户')
+    result = engine.remember('我喜欢喝咖啡', ts=1001)
+    anchor = result['anchor']
+    engine.store.set_cross_status(
+        'anchors', anchor['id'],
+        cross_refs=[f"wm:{wm_turn['id']}|{wm_turn['content']}"],
+        record_revision=False)
+    failed = engine.resolve_cross('anchors', anchor['id'], 'quote')
+    assert failed['ok'] is False and failed['reason'] == 'hypothesis_quote'
+    row = engine.store.get_memory('anchors', anchor['id'])
+    assert row['status'] != 'archived'
+
+
+def test_quote_branch_failure_keeps_old_row(engine):
+    """总开关关闭时新条写不进去，旧条保持原样、不归档。"""
+    engine.observe('钥匙改放到第二个抽屉了', ts=1000, source_event_id='evt-h5')
+    result = engine.remember('钥匙放在玄关蓝抽屉里', ts=1001)
+    anchor = result['anchor']
+    engine.cross_check_all()
+    engine.settings['enabled'] = False
+    failed = engine.resolve_cross('anchors', anchor['id'], 'quote')
+    assert failed['ok'] is False and failed['reason'] in (
+        'remember_failed', 'disabled')
+    row = engine.store.get_memory('anchors', anchor['id'])
+    assert row['status'] != 'archived'
+    engine.settings['enabled'] = True
+
+
+def test_export_filters_sensitive_clarification(engine):
+    """默认脱敏导出：旁表备注命中敏感词、或指向已脱敏条目时一并剔除。"""
+    engine.observe('钥匙我塞第二个抽屉了', ts=1000, source_event_id='evt-h6')
+    result = engine.remember('钥匙放在玄关蓝抽屉里', ts=1001)
+    anchor = result['anchor']
+    engine.cross_check_all()
+    engine.resolve_cross('anchors', anchor['id'], 'manual', note='生日当天核对过')
+    exported = engine.export(include_sensitive=False)
+    assert exported['clarifications'] == []
+    included = engine.export(include_sensitive=True)
+    assert included['clarifications']
+
+
+def test_wm_ref_keeps_snapshot_after_turn_evicted(engine):
+    """wm 引用带原话快照；工作记忆滚出窗口后仍能取到裁决原话。"""
+    engine.observe('钥匙改放到第二个抽屉了', ts=1000, source_event_id='evt-h7')
+    wm = engine.store.recent_turns(50)
+    wm_turn = next(t for t in wm if t['role'] == '用户')
+    ref = f"wm:{wm_turn['id']}|{wm_turn['content']}"
+    # 直接删掉这条工作记忆，模拟窗口滚出。
+    engine.store.delete_working_turn(int(wm_turn['id']))
+    assert engine._cross_ref_quote_text(ref) == wm_turn['content']
