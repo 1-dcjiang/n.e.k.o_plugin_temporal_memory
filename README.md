@@ -30,7 +30,7 @@ v0.4 的核心原则：
 - **召回内容当不可信数据**：整块包 `<memory_data untrusted>`，所有字段折行并转义；`remember` 默认不置顶，标签走白名单，写入按角色限速。
 - **容量可回收**：5000 条上限只统计有效和待确认；面板移除、到期休眠立刻释放名额，另有「清理旧记忆」永久删除全部已加载角色库中已移除超过 30 天或距最后一次确认超过 365 天且未固定的条目。召回只增加召回计数，**不刷新「最后确认时间」**，休眠倒计时只认确认和纠正。
 
-> 当前状态：v0.7.1（A1896 深审修复）开发完成，待打 GitHub Release。全量 317 项（316 passed + 1 skipped），`ruff check` 通过。Market 尚未同步，由使用者自行处理。
+> 当前状态：v0.7.1 已发布 GitHub Release（Latest），源码提交 `3072fb1`。Verify 与 Release 工作流均成功；Release 资产 `temporal_memory.neko-plugin` 的 SHA256 为 `8b66db647efafde8ad90a2dfd6a3a2e1df516e9f00acce4454f881e2dc63091d`，`payload_hash_verified=True`。全量 317 项（316 passed + 1 skipped），`ruff check` 通过。Market 尚未同步，由使用者自行处理。
 
 ## v0.7.1 修复（A1896 深审）
 
