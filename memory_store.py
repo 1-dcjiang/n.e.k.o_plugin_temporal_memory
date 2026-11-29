@@ -69,6 +69,9 @@ CREATE TABLE IF NOT EXISTS anchors (
     recall_count INTEGER NOT NULL DEFAULT 0,
     last_recalled INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
+    cross_refs TEXT NOT NULL DEFAULT '',
+    conflict_status TEXT NOT NULL DEFAULT 'none',
+    supersedes_id TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
 
@@ -93,6 +96,9 @@ CREATE TABLE IF NOT EXISTS semantics (
     recall_count INTEGER NOT NULL DEFAULT 0,
     last_recalled INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
+    cross_refs TEXT NOT NULL DEFAULT '',
+    conflict_status TEXT NOT NULL DEFAULT 'none',
+    supersedes_id TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
 
@@ -122,6 +128,20 @@ CREATE TABLE IF NOT EXISTS revisions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_revisions_ts ON revisions(ts);
+
+CREATE TABLE IF NOT EXISTS clarifications (
+    id TEXT PRIMARY KEY,
+    ref_table TEXT NOT NULL,
+    ref_id TEXT NOT NULL,
+    quote_layer_table TEXT NOT NULL,
+    quote_layer_id TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    decided_by TEXT NOT NULL DEFAULT 'user',
+    revision_id TEXT NOT NULL DEFAULT '',
+    clarified_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_clarifications_ref ON clarifications(ref_table, ref_id);
 """
 
 ANCHOR_SEARCH_MIN_CHARS = 2
@@ -133,7 +153,8 @@ MAX_TOTAL_MEMORIES = 5000
 PURGE_ARCHIVED_DAYS = 30
 PURGE_DORMANT_DAYS = 365
 MAX_REVISIONS = 1000
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+CROSS_STATUS = ('none', 'suspected', 'resolved', 'conflicting')
 
 
 class MemoryCapacityError(RuntimeError):
@@ -448,8 +469,34 @@ class MemoryStore:
                 "SET event_id = source_kind || ':' || event_id "
                 "WHERE event_id <> '' AND "
                 "instr(event_id, source_kind || ':') <> 1")
-            conn.execute("INSERT OR REPLACE INTO meta(k, v) "
-                         f"VALUES('schema_version', '{SCHEMA_VERSION}')")
+
+        if version < 5:
+            # v5：跨层对照新列 + 澄清旁表。老库按 PRAGMA table_info 缺什么补什么，
+            # 回填 none / [] / 空串；旁表结构由 SCHEMA_SQL 的 CREATE IF NOT EXISTS 兜底。
+            for table in ('anchors', 'semantics'):
+                columns = {row['name'] for row in
+                           conn.execute(f'PRAGMA table_info({table})')}
+                if 'cross_refs' not in columns:
+                    conn.execute(
+                        f'ALTER TABLE {table} ADD COLUMN cross_refs TEXT NOT NULL DEFAULT \'\'')
+                if 'conflict_status' not in columns:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN conflict_status TEXT NOT NULL DEFAULT 'none'")
+                if 'supersedes_id' not in columns:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN supersedes_id TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                'CREATE TABLE IF NOT EXISTS clarifications ('
+                'id TEXT PRIMARY KEY, ref_table TEXT NOT NULL, ref_id TEXT NOT NULL, '
+                'quote_layer_table TEXT NOT NULL, quote_layer_id TEXT NOT NULL, '
+                'note TEXT NOT NULL DEFAULT \'\', decided_by TEXT NOT NULL DEFAULT \'user\', '
+                'revision_id TEXT NOT NULL DEFAULT \'\', clarified_at INTEGER NOT NULL)')
+            conn.execute(
+                'CREATE INDEX IF NOT EXISTS idx_clarifications_ref '
+                'ON clarifications(ref_table, ref_id)')
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(k, v) "
+                f"VALUES('schema_version', '{SCHEMA_VERSION}')")
 
         # 老库补完列再建索引：CREATE INDEX 引用不存在的列会直接报错
         conn.execute('CREATE INDEX IF NOT EXISTS idx_anchors_status_ts ON anchors(status, ts)')
@@ -935,6 +982,7 @@ class MemoryStore:
                          'WHERE attach_anchor_id=?', (anchor_id,))
             if clean_revisions:
                 self._purge_revision_refs(conn, anchor_id)
+            self._purge_clarifications(conn, 'anchors', anchor_id)
             conn.execute('DELETE FROM anchors WHERE id=?', (anchor_id,))
             self._commit(conn)
         if purge_residue:
@@ -958,6 +1006,7 @@ class MemoryStore:
                          (semantic_id,))
             if clean_revisions:
                 self._purge_revision_refs(conn, semantic_id)
+            self._purge_clarifications(conn, 'semantics', semantic_id)
             conn.execute('DELETE FROM semantics WHERE id=?', (semantic_id,))
             self._commit(conn)
         if purge_residue:
@@ -985,7 +1034,8 @@ class MemoryStore:
                 'revisions': int(conn.execute('SELECT COUNT(*) FROM revisions').fetchone()[0]),
             }
             for name in ('anchors', 'semantics', 'wm', 'topics_edges',
-                         'event_semantics', 'processed_events', 'revisions'):
+                         'event_semantics', 'processed_events', 'revisions',
+                         'clarifications'):
                 conn.execute(f'DELETE FROM {name}')
             self._set_meta(conn, 'head', '')
             self._set_meta(conn, 'tail', '')
@@ -1495,6 +1545,156 @@ class MemoryStore:
                     (limit,)).fetchall()
         return [dict(r) for r in rows]
 
+    # ---------------------------------------------------------------- 跨层对照
+
+    @staticmethod
+    def _parse_cross_refs(raw: Any) -> list[str]:
+        try:
+            data = json.loads(raw or '[]')
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        return [str(item) for item in data if str(item).strip()]
+
+    def cross_layer_candidates(self) -> dict[str, list[dict[str, Any]]]:
+        """登记层(manual)活跃行 + 原话层(chat_turn)活跃行 + 近期工作记忆。只读。"""
+        manual: list[dict[str, Any]] = []
+        quotes: list[dict[str, Any]] = []
+        with self._lock, self._session() as conn:
+            for table in ('anchors', 'semantics'):
+                for row in conn.execute(
+                        f"SELECT * FROM {table} WHERE status IN ('active', 'pending')").fetchall():
+                    item = dict(row)
+                    item['_table'] = table
+                    (manual if item.get('source_kind') == 'manual' else quotes).append(item)
+            working = [dict(r) for r in conn.execute(
+                'SELECT id, ts, role, content FROM wm '
+                'ORDER BY id DESC LIMIT 20').fetchall()]
+        return {'manual': manual, 'quotes': quotes, 'working': list(reversed(working))}
+
+    def cross_status_items(self, statuses: Iterable[str] = ('suspected', 'conflicting'),
+                           limit: int = 120) -> list[dict[str, Any]]:
+        wanted = tuple(statuses)
+        out: list[dict[str, Any]] = []
+        with self._lock, self._session() as conn:
+            for table in ('anchors', 'semantics'):
+                rows = conn.execute(
+                    f"SELECT * FROM {table} WHERE conflict_status IN "
+                    f"({','.join('?' for _ in wanted)}) "
+                    'ORDER BY updated_at DESC LIMIT ?',
+                    (*wanted, max(1, int(limit)))).fetchall()
+                for row in rows:
+                    item = dict(row)
+                    item['_table'] = table
+                    out.append(item)
+        return out[:limit]
+
+    def cross_suspected_count(self) -> int:
+        with self._lock, self._session() as conn:
+            total = 0
+            for table in ('anchors', 'semantics'):
+                total += int(conn.execute(
+                    f"SELECT COUNT(*) FROM {table} "
+                    "WHERE conflict_status='suspected'").fetchone()[0])
+        return total
+
+    def set_cross_status(self, table: str, memory_id: str, *,
+                         conflict_status: str | None = None,
+                         cross_refs: Iterable[str] | None = None,
+                         supersedes_id: str | None = None,
+                         record_revision: bool = True,
+                         action: str = 'cross_check') -> dict[str, Any]:
+        """写登记层(manual)条目的跨层状态、引用与替代链；原话层行拒绝写入。"""
+        table = self._table(table)
+        if conflict_status is not None and conflict_status not in CROSS_STATUS:
+            return {'ok': False, 'reason': 'bad_status'}
+        with self.transaction():
+            with self._lock, self._session() as conn:
+                row = conn.execute(
+                    f'SELECT * FROM {table} WHERE id=?', (memory_id,)).fetchone()
+                if row is None:
+                    return {'ok': False, 'reason': 'not_found'}
+                before = dict(row)
+                if before.get('source_kind') != 'manual':
+                    # 原话证据层只读：跨层写方法不能改 chat_turn 行的任何字段。
+                    return {'ok': False, 'reason': 'quote_layer_readonly'}
+                updates: dict[str, Any] = {}
+                if conflict_status is not None:
+                    updates['conflict_status'] = conflict_status
+                if cross_refs is not None:
+                    updates['cross_refs'] = json.dumps(
+                        [str(x) for x in cross_refs if str(x).strip()],
+                        ensure_ascii=False)
+                if supersedes_id is not None:
+                    updates['supersedes_id'] = str(supersedes_id or '')
+                if not updates:
+                    return {'ok': False, 'reason': 'no_fields'}
+                updates['updated_at'] = _now()
+                assignments = ', '.join(f'{key}=?' for key in updates)
+                conn.execute(
+                    f'UPDATE {table} SET {assignments} WHERE id=?',
+                    (*updates.values(), memory_id))
+                after = {**before, **updates}
+                revision = self._record_revision(conn, action, [before], [after]) \
+                    if record_revision else ''
+                self._commit(conn)
+        return {'ok': True, 'revision': revision, 'item': after}
+
+    def add_clarification(self, *, ref_table: str, ref_id: str,
+                           quote_layer_table: str, quote_layer_id: str,
+                           note: str = '', decided_by: str = 'user',
+                           revision_id: str = '') -> dict[str, Any]:
+        """在独立旁表留只读标注；不回写原话层任何字段。"""
+        if ref_table not in {'anchors', 'semantics'}:
+            return {'ok': False, 'reason': 'bad_ref_table'}
+        record_id = f'clr_{uuid.uuid4().hex[:12]}'
+        record = {
+            'id': record_id,
+            'ref_table': ref_table,
+            'ref_id': ref_id,
+            'quote_layer_table': quote_layer_table,
+            'quote_layer_id': quote_layer_id,
+            'note': str(note or ''),
+            'decided_by': str(decided_by or 'user'),
+            'revision_id': revision_id or '',
+            'clarified_at': _now(),
+        }
+        with self._lock, self._session() as conn:
+            conn.execute(
+                'INSERT INTO clarifications(id, ref_table, ref_id, quote_layer_table, '
+                'quote_layer_id, note, decided_by, revision_id, clarified_at) '
+                'VALUES(?,?,?,?,?,?,?,?,?)',
+                (record['id'], record['ref_table'], record['ref_id'],
+                 record['quote_layer_table'], record['quote_layer_id'],
+                 record['note'], record['decided_by'], record['revision_id'],
+                 record['clarified_at']))
+            self._commit(conn)
+        return {'ok': True, 'clarification': record}
+
+    def get_clarifications(self, ref_table: str = '',
+                           ref_id: str = '') -> list[dict[str, Any]]:
+        with self._lock, self._session() as conn:
+            if ref_table and ref_id:
+                rows = conn.execute(
+                    'SELECT * FROM clarifications WHERE ref_table=? AND ref_id=? '
+                    'ORDER BY clarified_at ASC', (ref_table, ref_id)).fetchall()
+            else:
+                rows = conn.execute(
+                    'SELECT * FROM clarifications ORDER BY clarified_at ASC').fetchall()
+        return [dict(r) for r in rows]
+
+    def _purge_clarifications(self, conn: sqlite3.Connection,
+                              table: str, memory_id: str) -> None:
+        """永久删除登记行时清旁表标注；删原话行时只清空引用，不反查报错。"""
+        conn.execute(
+            'DELETE FROM clarifications WHERE ref_table=? AND ref_id=?',
+            (table, memory_id))
+        conn.execute(
+            'UPDATE clarifications SET quote_layer_id=\'\' '
+            'WHERE quote_layer_table=? AND quote_layer_id=?',
+            (table, memory_id))
+
     def _record_revision(self, conn: sqlite3.Connection, action: str,
                          before: list[dict[str, Any]], after: list[dict[str, Any]]) -> str:
         revision_id = f'rev_{uuid.uuid4().hex[:12]}'
@@ -1883,7 +2083,8 @@ class MemoryStore:
                               if k not in {'id', '_table'} and k in {
                                   'summary', 'content', 'quote', 'kind', 'status', 'pinned',
                                   'conflict_group', 'confirm_count', 'last_confirmed_at',
-                                  'updated_at', 'tags', 'score'}}
+                                  'updated_at', 'tags', 'score', 'cross_refs',
+                                  'conflict_status', 'supersedes_id'}}
                     if not fields:
                         continue
                     if (fields.get('status') in {'active', 'pending'}
@@ -1955,6 +2156,7 @@ class MemoryStore:
                 'UNION ALL '
                 "SELECT conflict_group FROM semantics WHERE status='pending' AND conflict_group!=''"
                 ')').fetchone()[0]
+            cross_suspected = self.cross_suspected_count()
         return {
             'anchors': anchors,
             'semantics': semantics,
@@ -1964,6 +2166,7 @@ class MemoryStore:
             'tiers': self.tier_stats(),
             'statuses': {r['status']: r['n'] for r in status_rows},
             'pending_conflicts': int(pending or 0),
+            'cross_suspected': int(cross_suspected),
             'turn_no': int(turn_row['v']) if turn_row else 0,
             'unique_index_skipped': list(self._unique_index_skipped),
         }

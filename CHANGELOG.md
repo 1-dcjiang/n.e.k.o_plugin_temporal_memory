@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0（跨层矛盾检测，Schema v5）
+
+- 两层分离：`source_kind='manual'` 登记事实层与 `source_kind='chat_turn'` 原话证据层（含近期工作记忆）同表区分；跨层写方法只能改 manual 行，原话层 `quote/summary/content` 在任何裁决分支都不改写，后端对原话层回写返回 `quote_layer_readonly`。
+- 纯规则跨层对齐（零模型调用）：抽取对象、地点、偏好极性、时间明确度槽位；对齐相似度达阈值且同槽位取值不同才列疑似分歧；双方时间都不明时降级低置信候选；超出时间窗的两条不作同一话题。
+- 三分支裁决：`manual` 只在旁表 `clarifications` 留标注；`quote` 归档旧条、记 `supersedes_id` 替代链并按原话重建登记条；`both` 双方保留、召回时一并提示。旁表独立存放 `ref_table/ref_id/quote_layer_table/quote_layer_id/note/decided_by/revision_id/clarified_at`。
+- 存储升级到 Schema v5：`anchors` / `semantics` 新增 `cross_refs`(JSON 数组)、`conflict_status`(none/suspected/resolved/conflicting)、`supersedes_id`；新建 `clarifications` 旁表与索引；v4 老库启动自动补列、建表、回填默认值并写 meta，不删数据；导出 `schema=5` 并携带旁表标注。
+- 六个配置键：`cross_check_on_write`(默认 true)、`cross_check_on_recall`(默认 true)、`cross_check_mark_suspected`(默认 false)、`cross_check_model_assist`(预留，当前版本不调模型)、`cross_check_align_sim`(默认 0.5，范围 0.2~1)、`cross_check_window_days`(默认 180，范围 7~3650)。
+- 面板与 i18n：新增跨层分歧卡片（重新扫描 + 每条三分支按钮），中英各补 23 键，两册同构（各 246 键）；新增 `cross_check_scan`（批量只读扫描）与 `resolve_cross`（裁决）两个面板入口。
+- 召回行为：`suspected` 条目保持 `active` 照常召回，仅附「跨层待核对」提示，不进 pending；批量扫描默认只读，是否回写 `suspected` 由 `cross_check_mark_suspected` 控制。
+- 测试：新增 `tests/test_cross_layer.py` 13 项，覆盖规则命中、原话层只读、三分支、v5 迁移、导出旁表、撤销；全量 306 项（305 passed + 1 skipped），`ruff check` 通过。
+- 已知边界：旁表行与替代链的撤销恢复未纳入 `undo_last`（快照只覆盖行字段）；`cross_check_model_assist` 为预留开关，后端暂未接模型复核；不做自动裁决、自动合并、回写原话层、向量检索、云同步与被动注入。
+- 版本 0.7.0。
+
 ## 0.6.4（A1825 增量深审修复）
 
 - M1 假设/事实顺序：事实豁免前移到 INLINE 之前，`我对花生过敏，假如你做饭请注意`、`我的版本是 3.2，假如升级失败请回滚` 不再整句判假设。句首 `假如/倘若` 不再无条件判假设，`假如明天下雨，请提醒我带伞` 保留为条件提醒。

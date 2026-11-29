@@ -29,10 +29,16 @@ type MemoryConfig = {
   hypothesis_retention_days: number
   export_sensitive_by_default: boolean
   consolidate_duplicates: boolean
+  cross_check_on_write: boolean
+  cross_check_on_recall: boolean
+  cross_check_mark_suspected: boolean
+  cross_check_model_assist: boolean
+  cross_check_align_sim: number
+  cross_check_window_days: number
 }
 
 type MemoryItem = {
-  table: "anchors" | "semantics"
+  table?: "anchors" | "semantics" | string
   id: string
   text: string
   quote?: string
@@ -49,6 +55,8 @@ type MemoryItem = {
   source_kind?: string
   source_event_id?: string
   conflict_group?: string
+  conflict_status?: string
+  cross_refs?: string
   tags?: string | string[]
   character?: string
 }
@@ -87,6 +95,8 @@ type MemoryState = {
   conflicts_truncated?: boolean
   orphan_pending?: MemoryItem[]
   orphan_pending_truncated?: boolean
+  cross_conflicts?: MemoryItem[]
+  cross_conflicts_truncated?: boolean
   working_memory?: WorkingTurn[]
   unloaded_databases?: UnloadedDatabase[]
   pending_alert_days?: number
@@ -133,6 +143,8 @@ const NUMERIC_FIELDS: Array<{
   { key: "recall_char_budget", label: "ui.field.recall_char_budget.label", help: "ui.field.recall_char_budget.help" },
   { key: "recall_token_budget", label: "ui.field.recall_token_budget.label", help: "ui.field.recall_token_budget.help" },
   { key: "hypothesis_retention_days", label: "ui.field.hypothesis_retention_days.label", help: "ui.field.hypothesis_retention_days.help" },
+  { key: "cross_check_align_sim", label: "ui.field.cross_check_align_sim.label", help: "ui.field.cross_check_align_sim.help" },
+  { key: "cross_check_window_days", label: "ui.field.cross_check_window_days.label", help: "ui.field.cross_check_window_days.help" },
 ]
 
 const STATUS_LABEL_KEY: Record<string, string> = {  active: "ui.status.active",
@@ -148,6 +160,11 @@ const KIND_LABEL_KEY: Record<string, string> = {
   decision: "ui.kind.decision",
   fact: "ui.kind.fact",
   hypothesis: "ui.kind.hypothesis",
+}
+
+const CROSS_STATUS_KEY: Record<string, string> = {
+  suspected: "ui.cross.status_suspected",
+  conflicting: "ui.cross.status_conflicting",
 }
 
 // 助手角色在历史数据里既可能是英文 role，也可能是中文值；用转义避免面板出现硬编码中文。
@@ -189,6 +206,8 @@ export default function TemporalMemorySettings(
   const conflictsTruncated = Boolean(props.state?.conflicts_truncated)
   const orphanPending = props.state?.orphan_pending || []
   const orphanPendingTruncated = Boolean(props.state?.orphan_pending_truncated)
+  const crossConflicts = props.state?.cross_conflicts || []
+  const crossConflictsTruncated = Boolean(props.state?.cross_conflicts_truncated)
   const workingMemory = props.state?.working_memory || []
   const unloaded = props.state?.unloaded_databases || []
   const pendingAlertDays = Number(props.state?.pending_alert_days ?? 7) || 7
@@ -212,6 +231,18 @@ export default function TemporalMemorySettings(
     "includeSensitive",
     () => Boolean(config.export_sensitive_by_default ?? false),
   )
+  const [crossOnWrite, setCrossOnWrite] = props.useLocalState(
+    "crossOnWrite", () => Boolean(config.cross_check_on_write ?? true),
+  )
+  const [crossOnRecall, setCrossOnRecall] = props.useLocalState(
+    "crossOnRecall", () => Boolean(config.cross_check_on_recall ?? true),
+  )
+  const [crossMarkSuspected, setCrossMarkSuspected] = props.useLocalState(
+    "crossMarkSuspected", () => Boolean(config.cross_check_mark_suspected ?? false),
+  )
+  const [crossModelAssist, setCrossModelAssist] = props.useLocalState(
+    "crossModelAssist", () => Boolean(config.cross_check_model_assist ?? false),
+  )
   const [openId, setOpenId] = props.useLocalState("openId", () => "")
   const [notice, setNotice] = props.useLocalState("notice", () => "")
   const confirm = useConfirm()
@@ -234,6 +265,10 @@ export default function TemporalMemorySettings(
 
   async function save() {
     const payload: Record<string, unknown> = { enabled }
+    payload.cross_check_on_write = crossOnWrite
+    payload.cross_check_on_recall = crossOnRecall
+    payload.cross_check_mark_suspected = crossMarkSuspected
+    payload.cross_check_model_assist = crossModelAssist
     for (const field of NUMERIC_FIELDS) {
       const raw = (values[field.key] ?? "").trim()
       if (raw === "") continue
@@ -293,6 +328,15 @@ export default function TemporalMemorySettings(
       tags: editTags,
     })
     setEditId("")
+  }
+
+  async function resolveCross(item: MemoryItem, decision: string) {
+    await act("resolve_cross", {
+      table: item.table,
+      id: item.id,
+      decision,
+      character: item.character ?? "",
+    })
   }
 
   async function exportJson() {
@@ -745,6 +789,51 @@ export default function TemporalMemorySettings(
           </Card>
         )}
 
+        {crossConflicts.length > 0 && (
+          <Card title={t("ui.cross.title")}>
+            <Stack>
+              <Inline align="center" justify="space-between">
+                <Text>{t("ui.cross.hint")}</Text>
+                <Button tone="default" onClick={() => act("cross_check_scan", {})}>
+                  {t("ui.cross.scan")}
+                </Button>
+              </Inline>
+              {crossConflictsTruncated && (
+                <Alert tone="warning">
+                  {t("ui.cross.truncated")}
+                </Alert>
+              )}
+              {crossConflicts.map((item) => (
+                <Card
+                  key={`${item.character || ""}:${item.table || ""}:${item.id}`}
+                  title={`${t(KIND_LABEL_KEY[item.kind || ""] || "ui.common.memory")} | ${shortTime(item)}`}
+                >
+                  <Stack>
+                    <Text>{item.text}</Text>
+                    <Inline align="center" justify="space-between">
+                      <StatusBadge
+                        tone="warning"
+                        label={t(CROSS_STATUS_KEY[item.conflict_status || ""] || "ui.common.unknown")}
+                      />
+                      <Inline>
+                        <Button tone="primary" onClick={() => resolveCross(item, "manual")}>
+                          {t("ui.cross.adopt_manual")}
+                        </Button>
+                        <Button tone="default" onClick={() => resolveCross(item, "quote")}>
+                          {t("ui.cross.adopt_quote")}
+                        </Button>
+                        <Button tone="default" onClick={() => resolveCross(item, "both")}>
+                          {t("ui.cross.keep_both")}
+                        </Button>
+                      </Inline>
+                    </Inline>
+                  </Stack>
+                </Card>
+              ))}
+            </Stack>
+          </Card>
+        )}
+
         {workingMemory.length > 0 && (
           <Card title={t("ui.working.title")}>
             <Stack>
@@ -970,6 +1059,26 @@ export default function TemporalMemorySettings(
             <Field label={t("ui.strategy.toggle_label")}>
               <Button tone={enabled ? "default" : "primary"} onClick={() => { setEnabled(!enabled) }}>
                 {enabled ? t("ui.strategy.enabled_on") : t("ui.strategy.enabled_off")}
+              </Button>
+            </Field>
+            <Field label={t("ui.field.cross_check_on_write.label")} help={t("ui.field.cross_check_on_write.help")}>
+              <Button tone={crossOnWrite ? "default" : "primary"} onClick={() => { setCrossOnWrite(!crossOnWrite) }}>
+                {crossOnWrite ? t("ui.strategy.enabled_on") : t("ui.strategy.enabled_off")}
+              </Button>
+            </Field>
+            <Field label={t("ui.field.cross_check_on_recall.label")} help={t("ui.field.cross_check_on_recall.help")}>
+              <Button tone={crossOnRecall ? "default" : "primary"} onClick={() => { setCrossOnRecall(!crossOnRecall) }}>
+                {crossOnRecall ? t("ui.strategy.enabled_on") : t("ui.strategy.enabled_off")}
+              </Button>
+            </Field>
+            <Field label={t("ui.field.cross_check_mark_suspected.label")} help={t("ui.field.cross_check_mark_suspected.help")}>
+              <Button tone={crossMarkSuspected ? "default" : "primary"} onClick={() => { setCrossMarkSuspected(!crossMarkSuspected) }}>
+                {crossMarkSuspected ? t("ui.strategy.enabled_on") : t("ui.strategy.enabled_off")}
+              </Button>
+            </Field>
+            <Field label={t("ui.field.cross_check_model_assist.label")} help={t("ui.field.cross_check_model_assist.help")}>
+              <Button tone={crossModelAssist ? "default" : "primary"} onClick={() => { setCrossModelAssist(!crossModelAssist) }}>
+                {crossModelAssist ? t("ui.strategy.enabled_on") : t("ui.strategy.enabled_off")}
               </Button>
             </Field>
             {NUMERIC_FIELDS.map((field) => (

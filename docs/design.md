@@ -160,3 +160,37 @@ v0.4 删除被动一侧的原因：用户明确要求「取消原版的注入方
 ## 10. 仍未决
 
 - 是否在 P2 就引入「半衰期衰减」以抑制 hot 固化。
+
+## 12. v0.7.0：跨层矛盾检测（Schema v5）
+
+### 12.1 为什么分两层
+
+旧库所有条目同表混放，`recent_semantics` 只按 kind 过滤、不区分来源，登记事实与原话证据互为对照时找不到边界。v0.7.0 用 `source_kind` 把同表条目分成两层：
+
+- `manual`：登记事实层，由 `remember` / 面板纠正与裁决写入，可被插件改写。
+- `chat_turn`：原话证据层，由 `observe` 提交；`wm:<id>` 引用近期工作记忆用户发言。原话层 `quote/summary/content` 在任何裁决分支都只读，跨层写方法对原话行返回 `quote_layer_readonly`。
+
+### 12.2 对齐与判矛盾（纯规则）
+
+`scoring.cross_align` / `cross_conflict` 不调模型：抽取对象、地点、偏好极性、时间明确度四个槽位。候选要求文本/对象相似度 ≥ `cross_check_align_sim`；同槽位取值不同才判疑似分歧，对象与地点都不重叠的两条不判。低置信条件是双方时间均 unknown/approximate；时间窗 `cross_check_window_days` 只在双方都有 `ts` 时用于排除。
+
+### 12.3 三分支与旁表
+
+`resolve_cross` 三个分支：
+
+- `manual`：旁表留标注，原话行不动，登记条保持现状。
+- `quote`：旧登记条归档、记 `supersedes_id` 替代链，按原话生成新的登记条；原话行本身不改写。
+- `both`：双方保留，召回时一并提示分歧。
+
+`clarifications` 旁表独立存放 `ref_table / ref_id / quote_layer_table / quote_layer_id / note / decided_by / revision_id / clarified_at`，与记忆行解耦，导出 `schema=5` 时一并带出。
+
+### 12.4 状态与召回
+
+`suspected` 不进 pending：条目保持 `active` 照常召回，渲染时附「跨层待核对」提示。批量扫描默认只读，是否把命中回写 `suspected` 由 `cross_check_mark_suspected` 控制；引用关系 `cross_refs` 始终落库（不记 revision 快照），状态标记才受开关控制。
+
+### 12.5 边界
+
+- `cross_check_model_assist` 为预留开关，当前版本后端不接模型复核。
+- 旁表行与替代链的撤销恢复未纳入 `undo_last`：revision 快照只覆盖条目行字段。
+- 不做自动裁决、自动合并、回写原话层、向量检索、云同步与被动注入。
+

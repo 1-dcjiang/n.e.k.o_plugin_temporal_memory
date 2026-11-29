@@ -16,7 +16,7 @@ N.E.K.O 插件：把对话压成**可核对原话的证据记忆**，而不是�
 - **原话证据由模型提交**：`user_text`、`source_event_id` 都由调用方传入，宿主和插件都没有拿聊天记录逐字核对。插件内部只做自洽检查（这句是否出现在本轮 `user_text`/工作记忆里，对不上降级为「未分组待确认」），整体伪造挡不住。
 - **对话明文落本地**：工作记忆与该轮摘录以明文 sqlite 存在插件私有目录（`data/`），导出 JSON 也含明文；不加密、不上传、不写宿主记忆库。
 - **召回是拉取式**：不注入系统提示，只有模型调用 `recall_temporal_memory` 时才会返回仍然有效的条目。
-- **回退到 v0.5.x 的残留**：旧版不认识 `status='hypothesis'`，回退后假设行会留在库里并被旧版导出；schema 版本未变，也没有降级提示。回退前建议先清空假设区或导出核对。
+- **版本回退提醒**：本版库为 Schema v5（含 `cross_refs` / `conflict_status` / `supersedes_id` 三列与 `clarifications` 旁表），回退到旧版时旧程序不识别新列与旁表；回退前建议先导出核对。
 
 v0.4 的核心原则：
 
@@ -25,11 +25,20 @@ v0.4 的核心原则：
 - **按需拉取**：只有用户明确问到过去、模型调用 `recall_temporal_memory` 时，才返回仍然有效的条目。
 - **到期休眠**：事件 90 天、偏好/事实 180 天没有再次确认就自动休眠；手动固定不衰减。
 - **矛盾先待确认**：新旧说法冲突时两边暂停召回，面板里选一条采用，另一条归档；已固定的旧条目不会被冻结，新说法单独列为未分组待确认，可逐条保留或归档。
+- **跨层对照**：登记事实层（`source_kind='manual'`）与原话证据层（`source_kind='chat_turn'` + 近期工作记忆）按纯规则对齐，同槽位取值不同列为疑似分歧；默认只读扫描，是否回写 `suspected` 由配置决定，裁决分「信登记层 / 信原话层 / 都保留」三分支，原话层字段不被改写。
 - **可纠正可撤销**：摘要/内容、类型和标签都能改，**原话证据只读**；纠正、固定、移除、冲突处理都留撤销快照，最多保留最近 1000 条。
 - **召回内容当不可信数据**：整块包 `<memory_data untrusted>`，所有字段折行并转义；`remember` 默认不置顶，标签走白名单，写入按角色限速。
 - **容量可回收**：5000 条上限只统计有效和待确认；面板移除、到期休眠立刻释放名额，另有「清理旧记忆」永久删除全部已加载角色库中已移除超过 30 天或距最后一次确认超过 365 天且未固定的条目。召回只增加召回计数，**不刷新「最后确认时间」**，休眠倒计时只认确认和纠正。
 
-> 当前状态：v0.6.4 已发布 GitHub Release（Latest），源码提交 `29547cf`。A1825 增量深审修复随 0.6.4 发布：新增 `tests/test_review_a1825.py` 9 项，全量 293 项（292 passed + 1 skipped），`ruff check` 通过；GitHub Actions Verify 与 Release 均成功。Release 资产 `temporal_memory.neko-plugin` 的 SHA256 为 `89c118dc7c34565c737b06055a6a3467b7a17bda932a4db14b92c27a61f33c72`，`payload_hash_verified=True`。Market 尚未同步。
+> 当前状态：v0.7.0（Schema v5）跨层矛盾检测升级，待打 GitHub Release。全量 306 项（305 passed + 1 skipped），`ruff check` 通过。Market 同步由使用者自行处理。
+
+## v0.7.0 新增能力
+
+- **登记层 / 原话层两层分离**：`source_kind='manual'` 为登记事实层，`source_kind='chat_turn'` 与近期工作记忆为原话证据层；两层同表用来源标记区分，写入权限隔离——跨层写方法只能改 manual 行，原话行的 `quote/summary/content` 任何分支都不动。
+- **跨层对齐与判矛盾（纯规则，零模型调用）**：抽取对象、地点、偏好极性与时间明确度；相似度达阈值且同槽位取值不同才报疑似矛盾；双方时间都不明时降级低置信候选，不强行标高置信；超过时间窗的两条不作同一话题。
+- **三种裁决分支**：`manual` 信登记层，旁表留标注、原话行不动；`quote` 信原话层，旧条归档并记 `supersedes_id` 替代链，按原话生成新的登记条；`both` 双方保留，召回时一并提示。旁表 `clarifications` 独立存放标注，可随导出 JSON 带出。
+- **配置开关**：写入时对照、召回时提示分歧、命中是否回写 `suspected`、对齐相似度阈值、跨层时间窗；模型辅助复核为预留开关，当前版本不调用模型。
+- **Schema v5 迁移**：老库启动自动补 `cross_refs / conflict_status / supersedes_id` 三列、建 `clarifications` 旁表并回填默认值，不删数据；导出 `schema=5` 并携带旁表标注。
 
 ## v0.6.0 新增能力
 
@@ -46,11 +55,11 @@ v0.4 的核心原则：
 
 ```
 temporal_memory/
-├── plugin.toml            # 插件元信息与配置项（v0.6.4）
+├── plugin.toml            # 插件元信息与配置项（v0.7.0）
 ├── config.example.toml    # 运行时配置模板
 ├── __init__.py            # 插件类：写入入口、按需召回、面板动作、生命周期、定时维护
-├── memory_store.py        # sqlite：锚点链、FTS5、语义网、工作记忆、撤销台账
-├── scoring.py             # 打分、摘要、标签、类型识别、冲突判定、假设识别（纯规则）
+├── memory_store.py        # sqlite：锚点链、FTS5、语义网、工作记忆、撤销台账、跨层旁表
+├── scoring.py             # 打分、摘要、标签、类型识别、冲突判定、假设识别、跨层对齐（纯规则）
 ├── retrieval.py           # 只读召回、置信度标签、加权排序与字符/token 预算裁剪
 ├── engine.py              # 调度器：observe / remember / recall / 休眠与分层
 ├── tests/                 # 单测、迁移测试、真实 SDK 注册测试
@@ -81,6 +90,8 @@ uv run neko-plugin build temporal_memory --out temporal_memory.neko-plugin
 | `recall` / `timeline` | 设置页 | 面板预览 | `agent_hidden`，不向模型暴露 |
 | `confirm_memory` / `pin_memory` / `correct_memory` / `archive_memory` | 设置页 | 用户核对、固定、纠正、移除 | 单条动作结果 + 撤销记录 |
 | `resolve_conflict` | 设置页 | 用户处理矛盾 | 保留一条、其余归档 |
+| `cross_check_scan` | 设置页 | 批量对照登记层与原话层 | 疑似分歧候选；默认只读，是否回写 `suspected` 看配置 |
+| `resolve_cross` | 设置页 | 裁决跨层分歧 | `manual` / `quote` / `both` 三分支 |
 | `undo_last` / `export_memories` | 设置页 | 撤销或导出 | 撤销最近一次面板动作 / JSON；导出可切换是否包含敏感条目 |
 | `clear_sensitive_memories` | 设置页 | 清除里程碑/纪念日/强情感条目 | `agent_hidden`，需 `confirmed` |
 | `delete_memory` / `clear_memories` | 设置页 | 单条永久删除或清空全部 | `agent_hidden`，需 `confirmed` |
@@ -121,6 +132,13 @@ uv run neko-plugin build temporal_memory --out temporal_memory.neko-plugin
 
 `pending` 条目不能直接确认或固定，必须在面板里选一条采用；另一条归档。处理动作可撤销。
 
+### 跨层分歧（v0.7.0）
+
+- 对照双方：登记事实层 manual 行 vs 原话证据层 chat_turn 行 + 近期工作记忆用户发言。
+- 命中条件：文本/对象对齐达阈值，且同一槽位（地点、偏好极性、状态、对象取值）不同；对象与地点都不重叠的两条不判矛盾。
+- 低置信：双方时间都不明（无具体日期）时只列低置信候选，不强行标高置信；开启「命中即标待核对」才把登记行标为 `suspected`。
+- 裁决：`manual` 只在旁表留标注；`quote` 归档旧条、按原话重建登记条并记替代链；`both` 双方保留。原话证据层行在任何分支都不改写字段。
+
 ## 面板
 
 - 记忆列表：类型、状态、分数、角色、剩余休眠天数。
@@ -128,25 +146,26 @@ uv run neko-plugin build temporal_memory --out temporal_memory.neko-plugin
 - 每条可确认、固定/取消、纠正（摘要/内容、类型、标签；原话只读）、移除。
 - 矛盾组单独置顶，逐条「采用这条」。
 - 「撤销上一步」只撤销最近一次动作，不会把别的角色库一起回滚。
-- 「导出 JSON」包含 `anchors`、`semantics` 与最近 `working_window` 行 `working_memory`（默认 8 行），含原话和状态；单表最多 10000 条、合计 20000 条，超限会返回 `truncated` 与提示。
+- 「导出 JSON」包含 `anchors`、`semantics`、跨层标注 `clarifications` 与最近 `working_window` 行 `working_memory`（默认 8 行），含原话和状态；单表最多 10000 条、合计 20000 条，超限会返回 `truncated` 与提示。
 - 工作记忆卡片直接展示每个角色最近 `working_window` 行用户/助手原文（默认 8 行，两行约一轮，8 行≈4 轮对话；窗口调大后多出来的行同样可见、可逐条永久删除），并提示明文存储与模型传入。
 - 单条可「永久删除」，不必等 30 天清理；「清空全部记忆」两次确认后清空数据目录里的所有角色库，包括当前没加载的库。
 - 已移除条目单独列出，最多最近 120 条，可直接永久删除；总开关关闭后写入和召回都停用。
 - 「未加载的角色库」只读列出磁盘上没挂载的库（角色名、条数、待确认、工作记忆行数、最后写入时间），点「载入这个库」才把该库挂进列表；启动时不会全量挂载。
 - 删掉一条记忆后，若工作记忆里还留着同一句原话，会再问一次「要不要一起删」，弹窗先列出待删行的角色、时间和原文预览（最多 8 行）——工作记忆按文本相似匹配，可能命中相近但不是同一条的行，删前自己看一眼；不选就原样保留。
 - 状态栏显示待确认条数，超过 7 天没处理会额外提醒（含最早一条等了多久）。
-- 面板文案全部走 `i18n/`，跟随宿主 locale（`zh-CN` / `en` 各 195 键，含数值插值），代码里不写死中文；单个库维护失败只跳过它并记日志，启动与其他库维护照跑，总开关关闭时启动也不做沉降。
+- 面板文案全部走 `i18n/`，跟随宿主 locale（`zh-CN` / `en` 各 246 键，含数值插值），代码里不写死中文；单个库维护失败只跳过它并记日志，启动与其他库维护照跑，总开关关闭时启动也不做沉降。
 
 ## 数据模型
 
 | 表 | 作用 | 关键字段 |
 |---|---|---|
-| `anchors` | 时间线节点 | `ts, summary, quote, source_event_id, kind, status, score, last_confirmed_at, pinned, prev_id, next_id` |
+| `anchors` | 时间线节点 | `ts, summary, quote, source_event_id, kind, status, score, last_confirmed_at, pinned, prev_id, next_id, cross_refs, conflict_status, supersedes_id` |
 | `anchors_fts` | 锚点全文索引 | FTS5，`trigram` 优先、回落 `unicode61`；短查询走 `LIKE` |
-| `semantics` | 偏好/事实/决定 | `content, quote, kind, status, score, last_confirmed_at, conflict_group, attach_anchor_id` |
+| `semantics` | 偏好/事实/决定 | `content, quote, kind, status, score, last_confirmed_at, conflict_group, attach_anchor_id, cross_refs, conflict_status, supersedes_id` |
 | `topics_edges` | 语义邻接 | `src, dst, weight`，按共享标签的 Jaccard 建边 |
 | `wm` | 工作记忆环形窗口 | `ts, role, content`，默认保留 8 行（用户/助手各一行，约 4 轮） |
 | `revisions` | 撤销台账 | `action, before_json, after_json, undone` |
+| `clarifications` | 跨层标注旁表 | `ref_table, ref_id, quote_layer_table, quote_layer_id, note, decided_by, revision_id, clarified_at` |
 | `meta` | 链表头尾指针 + 轮次计数 | `head` / `tail` / `turn_no` |
 
 存储位置：插件私有数据目录，按角色分库为 `memory-<角色>-<sha256前8位>.db`；取不到角色名时沿用唯一已有的角色库，没有才用 `memory.db`，WAL 模式。老库启动时自动补列、回填 `quote=summary`，不会删数据；0.4.9 的 `memory-<角色>.db` 会在首次访问时迁到新哈希名。连接统一开 `PRAGMA secure_delete=ON`，删除时释放的数据库页被擦拭为零；FTS 表在 sqlite 3.44 及以上启用 FTS5 的 `secure-delete`，删除时直接抹掉旧段里的词条，低版本退回删除后 `optimize` 合并段；每次单条删除后再跑 `wal_checkpoint(TRUNCATE)` 截断 WAL 旧帧。单条删除不需要 VACUUM；只有「清空全部」会 checkpoint + VACUUM 回收文件。这个保证只到数据库页：导出 JSON、`*.migrated` 迁移备份、磁盘快照仍可能是明文。
@@ -166,6 +185,12 @@ uv run neko-plugin build temporal_memory --out temporal_memory.neko-plugin
 | `max_recall_anchors` | `6` | 单次召回锚点上限 |
 | `max_recall_semantics` | `12` | 单次召回偏好/事实上限 |
 | `recall_char_budget` | `1200` | 按需召回字符预算 |
+| `cross_check_on_write` | `true` | 写入新登记条目时对照原话证据与近期发言 |
+| `cross_check_on_recall` | `true` | 召回时给待核对/分歧条目附提示 |
+| `cross_check_mark_suspected` | `false` | 扫描命中是否回写 `suspected`；false 只报候选 |
+| `cross_check_model_assist` | `false` | 预留：模型辅助复核，当前版本不调用模型 |
+| `cross_check_align_sim` | `0.5` | 跨层对齐相似度阈值（0.2~1） |
+| `cross_check_window_days` | `180` | 跨层时间窗（天），超出不作同一话题对照 |
 
 ## 打分规则
 

@@ -33,6 +33,9 @@ class BadStore:
     def orphan_pending(self, n):
         raise RuntimeError('disk I/O error')
 
+    def cross_status_items(self, statuses=('suspected', 'conflicting')):
+        raise RuntimeError('disk I/O error')
+
 
 class BadEngine:
     store = BadStore()
@@ -57,6 +60,9 @@ class GoodStore:
         return []
 
     def orphan_pending(self, n):
+        return []
+
+    def cross_status_items(self, statuses=('suspected', 'conflicting')):
         return []
 
 

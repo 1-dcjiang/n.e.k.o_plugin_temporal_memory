@@ -36,6 +36,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     'hypothesis_retention_days': 14,
     'export_sensitive_by_default': False,
     'consolidate_duplicates': True,
+    'cross_check_on_write': True,
+    'cross_check_on_recall': True,
+    'cross_check_mark_suspected': False,
+    'cross_check_model_assist': False,
+    'cross_check_align_sim': 0.5,
+    'cross_check_window_days': 180,
 }
 
 CONFIRM_SIMILARITY = 0.92
@@ -307,6 +313,20 @@ class MemoryEngine:
             result['reason'] = 'quote_not_in_working_memory'
             result['note'] = ('最近的工作记忆里没有这句用户原话，已放进「未分组待确认」：'
                               '核对后点「保留这条」才会进入召回。')
+        if self.settings.get('cross_check_on_write', True):
+            write_suspected = bool(self.settings.get('cross_check_mark_suspected', False))
+            cross_hits = self._cross_check_manual_row(
+                'anchors', anchor, write_suspected=write_suspected)
+            for semantic in result['semantics']:
+                semantic_id = semantic.get('id') if isinstance(semantic, dict) else None
+                if not semantic_id:
+                    continue
+                semantic_row = self.store.get_memory('semantics', semantic_id)
+                if semantic_row:
+                    cross_hits.extend(self._cross_check_manual_row(
+                        'semantics', semantic_row, write_suspected=write_suspected))
+            if cross_hits:
+                result['cross_conflicts'] = cross_hits
         return result
 
     def _create_hypothesis(self, user_text: str, *, ts: int, time_label: str,
@@ -373,6 +393,162 @@ class MemoryEngine:
         candidates = [fragment['content'] for fragment in fragments] or [text]
         return any(scoring.quote_matches(candidate, line)
                    for candidate in candidates for line in lines)
+
+    # ------------------------------------------------------------- 跨层对照
+
+    @staticmethod
+    def _cross_row_text(row: dict[str, Any]) -> str:
+        return str(row.get('summary') or row.get('content') or row.get('quote') or '')
+
+    def _cross_check_manual_row(self, table: str, row: dict[str, Any], *,
+                                write_suspected: bool) -> list[dict[str, Any]]:
+        """拿一条登记层条目对照原话层（chat_turn 行 + 近期用户发言）。只读扫描。"""
+        if row.get('source_kind') != 'manual' or row.get('status') not in ('active', 'pending'):
+            return []
+        text = self._cross_row_text(row)
+        if not text:
+            return []
+        threshold = float(self.settings.get('cross_check_align_sim', 0.5))
+        window_days = int(self.settings.get('cross_check_window_days', 180))
+        left_ts = int(row.get('ts') or 0)
+        candidates = self.store.cross_layer_candidates()
+        hits: list[dict[str, Any]] = []
+        refs: list[str] = []
+        for quote in candidates['quotes']:
+            quote_text = str(quote.get('quote') or quote.get('content')
+                             or quote.get('summary') or '')
+            if not quote_text:
+                continue
+            hit = scoring.cross_conflict(
+                text, quote_text, threshold=threshold, window_days=window_days,
+                left_ts=left_ts, right_ts=int(quote.get('ts') or 0))
+            if hit is None:
+                continue
+            ref = f"{quote['_table']}:{quote['id']}"
+            refs.append(ref)
+            hits.append({'ref': ref, 'ref_kind': 'quote', **hit})
+        for turn in candidates['working']:
+            if turn.get('role') not in ('用户', 'user'):
+                continue
+            turn_text = str(turn.get('content') or '')
+            if not turn_text:
+                continue
+            hit = scoring.cross_conflict(
+                text, turn_text, threshold=threshold, window_days=window_days,
+                left_ts=left_ts, right_ts=int(turn.get('ts') or 0))
+            if hit is None:
+                continue
+            ref = f"wm:{turn.get('id')}"
+            refs.append(ref)
+            hits.append({'ref': ref, 'ref_kind': 'working', **hit})
+        if hits:
+            # 引用关系是只读核对的台账，始终落库；是否把状态标成 suspected 受开关控制。
+            self.store.set_cross_status(
+                table, row['id'],
+                conflict_status='suspected' if write_suspected else None,
+                cross_refs=refs, record_revision=False, action='cross_check')
+        return hits
+
+    def cross_check_all(self) -> dict[str, Any]:
+        """批量扫描登记层与原话层；默认只读，是否回写 suspected 由配置决定。"""
+        candidates = self.store.cross_layer_candidates()
+        write_suspected = bool(self.settings.get('cross_check_mark_suspected', False))
+        reports: list[dict[str, Any]] = []
+        for row in candidates['manual']:
+            hits = self._cross_check_manual_row(
+                row['_table'], row, write_suspected=write_suspected)
+            if hits:
+                reports.append({
+                    'table': row['_table'],
+                    'id': row['id'],
+                    'text': self._cross_row_text(row),
+                    'hits': hits,
+                })
+        return {
+            'ok': True,
+            'scanned_manual': len(candidates['manual']),
+            'scanned_quotes': len(candidates['quotes']),
+            'reported': len(reports),
+            'write_suspected': write_suspected,
+            'candidates': reports,
+        }
+
+    @staticmethod
+    def _split_cross_ref(ref: str) -> tuple[str, str]:
+        if ref.startswith('wm:'):
+            return 'wm', ref[3:]
+        table, _, memory_id = ref.partition(':')
+        return table, memory_id
+
+    def _cross_ref_quote_text(self, ref: str) -> str:
+        table, ref_id = self._split_cross_ref(ref)
+        if table == 'wm':
+            try:
+                turn_id = int(ref_id)
+            except (TypeError, ValueError):
+                return ''
+            for turn in self.store.recent_turns(50):
+                if int(turn.get('id') or 0) == turn_id:
+                    return str(turn.get('content') or '')
+            return ''
+        row = self.store.get_memory(table, ref_id)
+        return str(row.get('quote') or row.get('content') or '') if row else ''
+
+    def resolve_cross(self, ref_table: str, ref_id: str, decision: str,
+                      note: str = '') -> dict[str, Any]:
+        """三分支裁决：manual 信登记层 / quote 信原话层 / both 两条都保留。
+
+        原话证据层行在任何分支都不被改写内容；quote 分支新条目仍落登记层。
+        """
+        row = self.store.get_memory(ref_table, ref_id)
+        if row is None:
+            return {'ok': False, 'reason': 'not_found'}
+        if row.get('source_kind') != 'manual':
+            return {'ok': False, 'reason': 'quote_layer_readonly'}
+        if decision not in ('manual', 'quote', 'both'):
+            return {'ok': False, 'reason': 'bad_decision'}
+        refs = self.store._parse_cross_refs(row.get('cross_refs'))
+        if decision == 'manual':
+            self.store.set_cross_status(
+                ref_table, ref_id, conflict_status='resolved',
+                action='resolve_cross_manual')
+            for ref in refs:
+                qtable, qid = self._split_cross_ref(ref)
+                self.store.add_clarification(
+                    ref_table=ref_table, ref_id=ref_id,
+                    quote_layer_table=qtable, quote_layer_id=qid,
+                    note=note, decided_by='user')
+            return {'ok': True, 'decision': 'manual'}
+        if decision == 'quote':
+            quote_text = ''
+            for ref in refs:
+                quote_text = self._cross_ref_quote_text(ref)
+                if quote_text:
+                    break
+            if not quote_text:
+                return {'ok': False, 'reason': 'no_quote'}
+            self.store.set_memory_state(
+                ref_table, ref_id, status='archived',
+                action='resolve_cross_quote', allow_pending=True)
+            fresh = self.remember(quote_text, ts=int(time.time()))
+            fresh_anchor = fresh.get('anchor') or {}
+            new_id = fresh_anchor.get('id') if isinstance(fresh_anchor, dict) else ''
+            if new_id:
+                self.store.set_cross_status(
+                    ref_table, ref_id, conflict_status='resolved',
+                    supersedes_id=new_id, action='resolve_cross_quote')
+            return {'ok': True, 'decision': 'quote',
+                    'old_id': ref_id, 'new_id': new_id}
+        self.store.set_cross_status(
+            ref_table, ref_id, conflict_status='conflicting',
+            action='resolve_cross_both')
+        for ref in refs:
+            qtable, qid = self._split_cross_ref(ref)
+            self.store.add_clarification(
+                ref_table=ref_table, ref_id=ref_id,
+                quote_layer_table=qtable, quote_layer_id=qid,
+                note=note or 'both retained', decided_by='user')
+        return {'ok': True, 'decision': 'both'}
 
     def _ingest_semantics(self, text: str, *, tags: list[str], ts: int,
                           source_event_id: str, attach_anchor_id: str | None,
@@ -465,6 +641,7 @@ class MemoryEngine:
             budget_tokens=int(self.settings['recall_token_budget']),
             exclude_ids=tuple(exclude_ids),
             count_as_recall=count_as_recall,
+            cross_check_on_recall=bool(self.settings.get('cross_check_on_recall', True)),
         )
 
     def timeline(self, start_ts: int | None = None, end_ts: int | None = None,
@@ -598,9 +775,10 @@ class MemoryEngine:
             redacted += working_redacted
         return {
             'exported_at': int(time.time()),
-            'schema': 4,
+            'schema': 5,
             'anchors': anchors[:cap],
             'semantics': semantics[:cap],
+            'clarifications': self.store.get_clarifications(),
             'working_memory': working,
             'truncated': {'anchors': anchors_truncated,
                           'semantics': semantics_truncated},

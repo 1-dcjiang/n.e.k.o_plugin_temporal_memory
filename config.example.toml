@@ -36,4 +36,18 @@ export_sensitive_by_default = false
 # 定时维护是否对完全重复的 active 条目去重归档
 consolidate_duplicates = true
 
+# 跨层对照：登记事实层 vs 原话证据层
+# 写入新登记条目时是否对照原话证据与近期发言
+cross_check_on_write = true
+# 召回时是否给待核对/分歧条目附提示
+cross_check_on_recall = true
+# 扫描命中是否直接把登记行标为 suspected；false 只报候选不改状态
+cross_check_mark_suspected = false
+# 预留：模型辅助复核开关，当前版本不调用模型
+cross_check_model_assist = false
+# 跨层对齐相似度阈值 0.2~1
+cross_check_align_sim = 0.5
+# 跨层时间窗（天）：间隔超过这么多天不作为同一话题对照
+cross_check_window_days = 180
+
 # v0.4 不再有被动注入：不往对话里 push_message，只由模型显式调用召回工具

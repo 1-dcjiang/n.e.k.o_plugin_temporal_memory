@@ -709,7 +709,7 @@ def test_schema_v4_prefixes_legacy_event_ids(tmp_path):
             "SELECT v FROM meta WHERE k='schema_version'").fetchone()[0]
     assert semantic[0] == 'chat_turn:evt-old'
     assert keys == {'chat_turn:evt-old'}
-    assert version == '4'
+    assert version == '5'
 
 
 def test_schema_v4_migration_survives_prefixed_id_collision(tmp_path):
@@ -740,7 +740,7 @@ def test_schema_v4_migration_survives_prefixed_id_collision(tmp_path):
             'SELECT event_id FROM processed_events').fetchall()}
         version = conn.execute('PRAGMA user_version').fetchone()[0]
     assert 'chat_turn:evt-dupe' in keys
-    assert version == 4
+    assert version == 5
     assert reopened.claim_event('chat_turn:evt-dupe', 'chat_turn') is False
     assert len(reopened.all_anchors()) == 2
     with reopened._session() as conn:
@@ -978,9 +978,9 @@ def test_reconfirm_returns_ids_without_old_evidence(engine):
     assert 'quote' not in item and 'content' not in item
 
 
-def test_engine_export_schema_is_4(engine):
+def test_engine_export_schema_is_5(engine):
     engine.remember('我对猫毛过敏', ts=100)
-    assert engine.export()['schema'] == 4
+    assert engine.export()['schema'] == 5
 
 
 def test_truncation_keeps_quote_closer(store):

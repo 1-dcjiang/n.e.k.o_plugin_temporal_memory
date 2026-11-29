@@ -10,6 +10,7 @@ import re
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import Any
 
 
 def _en_word(word: str) -> str:
@@ -471,3 +472,124 @@ def extract_semantics(text: str, limit: int = 3, min_chars: int = 8,
         if len(out) >= limit:
             break
     return out
+
+
+# ---------------------------------------------------------------- 跨层对照
+# 登记事实层(manual) 与原话证据层(chat_turn) 的纯规则比对；零模型调用。
+# 原则：宁可漏报不误报，不相干两条不硬凑成矛盾。
+
+_LOCATION_PATTERN = re.compile(
+    r'(?:放在?|塞[进到去]?|改放[到去]?|收在?|藏在?|放在?|在)([^，,。；;！!？?]{1,14})')
+_KNOWN_TIME_CUES = re.compile(
+    r'明天|下周|下周|后天|昨天|今天|上周|周末|下个月|下个月|明年|去年|月底|周一|周二|周三|周四|周五|周六|周日')
+_EXACT_TIME_PATTERN = re.compile(r'\d{4}\s*年|\d{1,2}\s*月\s*\d{1,2}\s*日|周[一二三四五六日天]')
+
+
+def _cross_object(text: str) -> str:
+    """取比对对象：优先偏好谓词宾语，其次事实主语宾语，最后去掉方位动词后的主体。"""
+    _, obj = preference_parts(text)
+    if obj:
+        return obj
+    match = _SUBJECT_PATTERN.search(text)
+    if match:
+        return match.group(1)
+    match = _DECISION_PATTERN.search(text)
+    if match:
+        return match.group(1)
+    location = _LOCATION_PATTERN.search(text)
+    if location:
+        head = text[:location.start()].strip('我本人的')
+        return head
+    return ''
+
+
+def _cross_location(text: str) -> str:
+    match = _LOCATION_PATTERN.search(text)
+    return compact_text(match.group(1)) if match else ''
+
+
+def parse_slot(text: str) -> dict[str, Any]:
+    """抽取跨层比对槽位：对象、地点、偏好极性、时间明确度。"""
+    text = _normalize(text)
+    if _EXACT_TIME_PATTERN.search(text):
+        time_certainty = 'exact'
+    elif _KNOWN_TIME_CUES.search(text):
+        time_certainty = 'approximate'
+    else:
+        time_certainty = 'unknown'
+    return {
+        'text': compact_text(text),
+        'object': compact_text(_cross_object(text)),
+        'location': _cross_location(text),
+        'attitude': preference_attitude(text),
+        'time_certainty': time_certainty,
+    }
+
+
+def cross_align(left: str, right: str, *, threshold: float = 0.5,
+                window_days: int = 180, left_ts: int = 0,
+                right_ts: int = 0) -> dict[str, Any] | None:
+    """两条是否在同一话题上。对齐失败返回 None；时间窗只在双方都有时间戳时排除。"""
+    lp, rp = parse_slot(left), parse_slot(right)
+    sim = similarity(left, right)
+    object_sim = similarity(lp['object'], rp['object']) \
+        if lp['object'] and rp['object'] else 0.0
+    shared_bigrams = _bigrams(left) & _bigrams(right)
+    location_match = bool(lp['location'] and rp['location']
+                          and lp['location'] == rp['location'])
+    if not (sim >= threshold or object_sim >= threshold
+            or (shared_bigrams and sim >= 0.25) or location_match):
+        return None
+    time_near = True
+    if left_ts and right_ts:
+        if abs(left_ts - right_ts) > max(1, int(window_days)) * 86400:
+            time_near = False
+    return {
+        'similarity': round(sim, 3),
+        'object_similarity': round(object_sim, 3),
+        'shared_bigrams': sorted(shared_bigrams),
+        'location_match': location_match,
+        'time_near': time_near,
+        'left': lp,
+        'right': rp,
+    }
+
+
+def cross_conflict(left: str, right: str, *, threshold: float = 0.5,
+                   window_days: int = 180, left_ts: int = 0,
+                   right_ts: int = 0) -> dict[str, Any] | None:
+    """对齐成功且同一槽位取值不同 → 疑似矛盾；否则返回 None。"""
+    align = cross_align(left, right, threshold=threshold, window_days=window_days,
+                        left_ts=left_ts, right_ts=right_ts)
+    if align is None or not align['time_near']:
+        return None
+    lp, rp = align['left'], align['right']
+    slot = ''
+    if lp['attitude'] and rp['attitude'] and lp['attitude'] != rp['attitude']:
+        slot = 'attitude'
+    elif lp['location'] and rp['location'] and lp['location'] != rp['location']:
+        slot = 'location'
+    else:
+        left_neg = bool(_STRONG_NEGATION.search(left))
+        right_neg = bool(_STRONG_NEGATION.search(right))
+        if left_neg != right_neg and align['similarity'] >= 0.55:
+            slot = 'state'
+        elif (lp['object'] and rp['object'] and lp['object'] != rp['object']
+              and align['object_similarity'] >= 0.3):
+            slot = 'value'
+    if not slot:
+        return None
+    # 双方时间都不明（unknown/approximate 且无具体日期）时降级为低置信候选，
+    # 由引擎按配置决定是否落 suspected；规则本身不强行标矛盾。
+    confidence = 'high'
+    if lp['time_certainty'] == 'unknown' and rp['time_certainty'] == 'unknown':
+        confidence = 'low'
+    elif lp['time_certainty'] == 'approximate' and rp['time_certainty'] == 'approximate':
+        confidence = 'low'
+    return {
+        'slot': slot,
+        'left_value': lp['object'] or lp['location'] or lp['text'][:40],
+        'right_value': rp['object'] or rp['location'] or rp['text'][:40],
+        'confidence': confidence,
+        'alignment': {k: v for k, v in align.items() if k not in ('left', 'right')},
+    }

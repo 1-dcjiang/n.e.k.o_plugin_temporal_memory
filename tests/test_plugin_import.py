@@ -281,7 +281,7 @@ def test_export_memories_contains_quote(tmp_path):
     plugin = _make_plugin(tmp_path)
     asyncio.run(plugin.remember(text='我对猫毛过敏'))
     payload = asyncio.run(plugin.export_memories())
-    assert payload.value['schema'] == 4
+    assert payload.value['schema'] == 5
     assert any(item['quote'] == '我对猫毛过敏' for item in payload.value['anchors'])
 
 
@@ -489,7 +489,7 @@ def test_plugin_export_surfaces_truncation_warning(tmp_path, monkeypatch):
     plugin = _make_plugin(tmp_path)
     engine = asyncio.run(plugin._ensure_engine('猫娘'))
     monkeypatch.setattr(engine, 'export', lambda **_: {
-        'exported_at': 1, 'schema': 4, 'anchors': [{'id': 'epi_x'}],
+        'exported_at': 1, 'schema': 5, 'anchors': [{'id': 'epi_x'}],
         'semantics': [], 'truncated': {'anchors': True, 'semantics': False},
     })
     payload = asyncio.run(plugin.export_memories()).value

@@ -151,6 +151,8 @@ SETTING_RANGES: dict[str, tuple[float, float]] = {
     'recall_token_budget': (240, 8000),
     'hypothesis_retention_days': (1, 3650),
     'working_window': (0, 50),
+    'cross_check_align_sim': (0.2, 1.0),
+    'cross_check_window_days': (7, 3650),
 }
 
 
@@ -447,6 +449,7 @@ class TemporalMemoryPlugin(NekoPluginBase):
         conflicts: list[dict[str, Any]] = []
         orphans: list[dict[str, Any]] = []
         working: list[dict[str, Any]] = []
+        cross: list[dict[str, Any]] = []
         orphan_truncated = False
         archived_truncated = False
         read_errors: list[str] = []
@@ -455,7 +458,7 @@ class TemporalMemoryPlugin(NekoPluginBase):
         for character, engine in list(self._engines.items()):
             # 单个库读失败只跳过它：面板其余角色照常刷新，坏库名报到状态里
             marks = (len(memories), len(archived), len(conflicts),
-                     len(orphans), len(working))
+                     len(orphans), len(working), len(cross))
             flags = (orphan_truncated, archived_truncated)
             try:
                 for item in engine.list_memories(
@@ -487,10 +490,16 @@ class TemporalMemoryPlugin(NekoPluginBase):
                     item['table'] = item.pop('table_name', item.get('table') or '')
                     item['text'] = item.get('content') or ''
                     orphans.append(item)
+                for item in engine.store.cross_status_items():
+                    item['character'] = character
+                    item['table'] = item.pop('_table', item.get('table') or '')
+                    item['text'] = item.get('summary') or item.get('content') or ''
+                    cross.append(item)
             except Exception as exc:
                 # 回滚这个库已经追加的部分和截断标志，避免面板出现“半个角色”
                 for name, count in zip(
-                        (memories, archived, conflicts, orphans, working), marks,
+                        (memories, archived, conflicts, orphans, working, cross),
+                        marks,
                         strict=True):
                     del name[count:]
                 orphan_truncated, archived_truncated = flags
@@ -537,6 +546,8 @@ class TemporalMemoryPlugin(NekoPluginBase):
             'conflicts_truncated': conflict_truncated,
             'orphan_pending': orphans[:120],
             'orphan_pending_truncated': orphan_truncated or len(orphans) > 120,
+            'cross_conflicts': cross[:120],
+            'cross_conflicts_truncated': len(cross) > 120,
             'pending_alert_days': PENDING_ALERT_DAYS,
             'pending_overdue': len(waiting),
             'pending_oldest_days': round(max(waiting) / 86400, 1) if waiting else 0,
@@ -761,6 +772,91 @@ class TemporalMemoryPlugin(NekoPluginBase):
             return Err(SdkError('这条不是未分组的待确认记忆'))
         return Err(SdkError('没有找到这条待确认记忆'))
 
+    @ui.action(label='扫描跨层分歧', refresh_context=True)
+    @plugin_entry(
+        id='cross_check_scan',
+        name='扫描登记层与原话层分歧',
+        description='批量对照登记事实与原话证据，列出疑似矛盾；默认只读，是否回写待核对标记由设置决定。',
+        input_schema={
+            'type': 'object',
+            'properties': {
+                'character': {'type': 'string', 'description': '角色库；空串或不传表示默认库'},
+            },
+        },
+        metadata={'agent_hidden': True},
+    )
+    async def cross_check_scan(self, character: str | None = None, **_):
+        try:
+            if character is not None:
+                engine = self._engines.get(character)
+                if engine is None:
+                    return Err(SdkError('没有找到这个角色的记忆库'))
+                engines = [engine]
+            else:
+                engines = list(self._engines.values())
+            reports = []
+            for engine in engines:
+                reports.append(await asyncio.to_thread(engine.cross_check_all))
+            return Ok({
+                'ok': True,
+                'scanned_manual': sum(int(r.get('scanned_manual') or 0) for r in reports),
+                'scanned_quotes': sum(int(r.get('scanned_quotes') or 0) for r in reports),
+                'reported': sum(int(r.get('reported') or 0) for r in reports),
+                'write_suspected': bool(reports[0].get('write_suspected')) if reports else False,
+                'candidates': [c for r in reports for c in r.get('candidates') or []],
+            })
+        except Exception as exc:
+            self.logger.warning('跨层扫描失败: %s', exc)
+            return Err(SdkError('跨层扫描失败，请稍后重试'))
+
+    @ui.action(label='处理跨层分歧', refresh_context=True)
+    @plugin_entry(
+        id='resolve_cross',
+        name='裁决跨层分歧',
+        description='对疑似矛盾三选一：manual 信登记层（原话层不动）、quote 信原话层（旧条归档并按原话生成新条）、both 两条都保留。',
+        input_schema={
+            'type': 'object',
+            'properties': {
+                'table': {'type': 'string', 'enum': ['anchors', 'semantics']},
+                'id': {'type': 'string'},
+                'decision': {'type': 'string', 'enum': ['manual', 'quote', 'both']},
+                'note': {'type': 'string', 'description': '裁决备注（可选）'},
+                'character': {'type': 'string', 'description': '角色库；空串或不传表示默认库'},
+            },
+            'required': ['table', 'id', 'decision'],
+        },
+        metadata={'agent_hidden': True},
+    )
+    async def resolve_cross(self, table: str = '', id: str = '', decision: str = '',
+                            note: str = '', character: str | None = None, **_):
+        if table not in {'anchors', 'semantics'} or not id:
+            return Err(SdkError('table 与 id 都必填'))
+        if decision not in {'manual', 'quote', 'both'}:
+            return Err(SdkError('decision 必须是 manual / quote / both'))
+        reason = ''
+        try:
+            if character is not None:
+                engine = self._engines.get(character)
+                if engine is None:
+                    return Err(SdkError('没有找到这个角色的记忆库'))
+                engines = [engine]
+            else:
+                engines = list(self._engines.values())
+            for engine in engines:
+                result = await asyncio.to_thread(
+                    engine.resolve_cross, table, id, decision, note)
+                if result.get('ok'):
+                    return Ok(result)
+                reason = str(result.get('reason') or '')
+            if reason == 'quote_layer_readonly':
+                return Err(SdkError('原话证据层条目不可裁决'))
+            if reason == 'no_quote':
+                return Err(SdkError('找不到可采信的原话证据'))
+            return Err(SdkError('没有找到这条跨层分歧'))
+        except Exception as exc:
+            self.logger.warning('跨层裁决失败: %s', exc)
+            return Err(SdkError('裁决失败，请稍后重试'))
+
     @ui.action(label='撤销上一步', refresh_context=True)
     @plugin_entry(
         id='undo_last',
@@ -811,8 +907,9 @@ class TemporalMemoryPlugin(NekoPluginBase):
     async def export_memories(self, include_sensitive: bool | None = None, **_):
         if include_sensitive is None:
             include_sensitive = bool(self._settings.get('export_sensitive_by_default', False))
-        payload: dict[str, Any] = {'exported_at': 0, 'schema': 4,
+        payload: dict[str, Any] = {'exported_at': 0, 'schema': 5,
                                    'anchors': [], 'semantics': [],
+                                   'clarifications': [],
                                    'working_memory': [], 'redacted_sensitive': 0,
                                    'include_sensitive': bool(include_sensitive)}
         truncated = {'anchors': False, 'semantics': False, 'total': False}
@@ -863,6 +960,9 @@ class TemporalMemoryPlugin(NekoPluginBase):
                 for turn in one.get('working_memory') or []:
                     turn['character'] = character
                     payload['working_memory'].append(turn)
+                for clarification in one.get('clarifications') or []:
+                    clarification['character'] = character
+                    payload['clarifications'].append(clarification)
         except Exception as exc:
             self.logger.warning('导出记忆失败: %s', exc)
             return Err(SdkError('导出失败，请稍后重试'))
@@ -1637,6 +1737,7 @@ class TemporalMemoryPlugin(NekoPluginBase):
                                  'working_turns': 0, 'turn_no': 0,
                                  'characters': len(self._engines),
                                  'fts_mode': 'unknown', 'pending_conflicts': 0,
+                                 'cross_suspected': 0,
                                  'unique_index_skipped': [], 'stats_errors': []}
         tiers = {'hot': 0, 'warm': 0, 'cold': 0}
         statuses: dict[str, int] = {}
@@ -1653,7 +1754,7 @@ class TemporalMemoryPlugin(NekoPluginBase):
                     '统计角色库失败(%s): %s', character or '默认库', exc)
                 continue
             for key in ('anchors', 'semantics', 'edges', 'working_turns', 'turn_no',
-                        'pending_conflicts'):
+                        'pending_conflicts', 'cross_suspected'):
                 total[key] += int(stats.get(key) or 0)
             total['fts_mode'] = stats.get('fts_mode') or total['fts_mode']
             for name in stats.get('unique_index_skipped') or []:

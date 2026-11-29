@@ -335,3 +335,14 @@
 - 实现：`retrieval` 标签与 token 预算；`scoring.is_hypothesis()`；`engine.consolidate()` / `_is_sensitive()` / `export(include_sensitive)` / `clear_sensitive()`；插件 `clear_sensitive_memories`；面板与中英 i18n 同步。
 - 验收：`tests/test_upgrade_060.py` 7 项；全量 242 项（241 passed + 1 skipped）；`ruff`、`check --strict`、`check --release` 通过。
 - 版本 0.6.0。
+
+## 37. 跨层矛盾检测（0.7.0，Schema v5）
+
+- 两层：`manual` 登记事实层 vs `chat_turn` 原话证据层（含近期工作记忆），同表 `source_kind` 区分；原话层字段任何分支只读。
+- 规则对齐：对象/地点/极性/时间明确度槽位；`cross_check_align_sim` 阈值；`cross_check_window_days` 时间窗；双方时间均不明降级低置信。
+- 三分支：`manual`（旁表留标注）/ `quote`（旧条归档 + `supersedes_id` + 按原话重建登记条）/ `both`（双方保留）；旁表 `clarifications` 独立存放，导出携带。
+- 存储：`cross_refs` / `conflict_status` / `supersedes_id` 三列 + `clarifications` 表；v4→v5 自动迁移；导出 `schema=5`。
+- 配置：`cross_check_on_write`、`cross_check_on_recall`、`cross_check_mark_suspected`、`cross_check_model_assist`（预留）、`cross_check_align_sim`、`cross_check_window_days`。
+- 边界：`suspected` 保持 active 照常召回、附提示、不进 pending；批量扫描默认只读；不自动裁决/合并/回写原话层/向量检索/云同步/被动注入；旁表行与替代链撤销未纳入 `undo_last`。
+- 验收：`tests/test_cross_layer.py` 13 项；全量 306 项（305 passed + 1 skipped）；`ruff check` 通过。
+- 版本 0.7.0。
