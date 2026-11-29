@@ -6,6 +6,7 @@ v0.4 不再自动往对话里推记忆。写入只落本插件库；只有模型
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -95,6 +96,17 @@ def is_sensitive_text(text: Any) -> bool:
     return any(pattern.search(normalized) for pattern in SENSITIVE_TEXT_PATTERNS)
 
 
+def _cross_ref_snapshots(item: dict[str, Any]) -> list[str]:
+    """从 cross_refs 台账里取出引用附带的原话快照（| 之后的片段）。"""
+    raw = item.get('cross_refs')
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or '[]')
+        except (TypeError, ValueError):
+            raw = []
+    return [str(ref).partition('|')[2] for ref in (raw or []) if '|' in str(ref)]
+
+
 def _sensitive_reasons(item: dict[str, Any], table: str) -> tuple[str, ...]:
     """返回敏感原因，供预览区分正文/标签/仅情绪命中。"""
     reasons: list[str] = []
@@ -106,6 +118,11 @@ def _sensitive_reasons(item: dict[str, Any], table: str) -> tuple[str, ...]:
         if is_sensitive_text(item.get(key)):
             reasons.append('text')
             break
+    if not any(r == 'text' for r in reasons):
+        for snapshot in _cross_ref_snapshots(item):
+            if is_sensitive_text(snapshot):
+                reasons.append('text')
+                break
     if table == 'anchors' and float(item.get('emotion') or 0.0) >= 0.75:
         reasons.append('emotion')
     return tuple(reasons)
@@ -155,9 +172,10 @@ def _event_key(source_event_id: str, source_kind: str) -> str:
 
 
 class MemoryEngine:
-    def __init__(self, db_path: str, settings: dict[str, Any] | None = None) -> None:
+    def __init__(self, db_path: str, settings: dict[str, Any] | None = None,
+                 *, readonly: bool = False) -> None:
         self.settings = {**DEFAULT_SETTINGS, **(settings or {})}
-        self.store = MemoryStore(db_path)
+        self.store = MemoryStore(db_path, readonly=readonly)
         self._residue_purge_pending = False
 
     # ------------------------------------------------------------- 写入
@@ -259,8 +277,12 @@ class MemoryEngine:
 
     def remember(self, text: str, ts: int | None = None,
                  tags: Iterable[str] | None = None, *, pinned: bool = False,
-                 source_event_id: str = '') -> dict[str, Any]:
-        """显式写入（用户说「记住」或 UI 手动加锚点），证据就是这句原话。"""
+                 source_event_id: str = '', trusted: bool = False) -> dict[str, Any]:
+        """显式写入（用户说「记住」或 UI 手动加锚点），证据就是这句原话。
+
+        trusted=True 表示原话来自库内已核对证据（如跨层裁决采信原话），
+        不再回工作记忆窗口校验，避免早期原话对不上而卡进待确认。
+        """
         if not self.settings.get('enabled', True):
             return {'skipped': 'disabled', 'anchor': None, 'kind': '', 'semantics': []}
         event_key = _event_key(source_event_id, 'manual')
@@ -273,18 +295,22 @@ class MemoryEngine:
                             or self.store.semantics_for_event(event_key, 'manual')):
                         return self._duplicate_result(event_key, 'manual', manual=True)
                 return self._remember_text(text, ts=ts, tags=tags, pinned=pinned,
-                                           source_event_id=event_key)
+                                           source_event_id=event_key, trusted=trusted)
         except MemoryCapacityError:
             return {'skipped': 'capacity', 'anchor': None, 'kind': '',
                     'semantics': []}
 
     def _remember_text(self, text: str, *, ts: int | None,
                        tags: Iterable[str] | None, pinned: bool,
-                       source_event_id: str) -> dict[str, Any]:
+                       source_event_id: str, trusted: bool = False,
+                       ) -> dict[str, Any]:
         ts = int(time.time()) if ts is None else int(ts)
         tag_list = sorted({*(tags or ()), *scoring.extract_tags(text)})
         kind = scoring.classify_memory(text)
-        verified = self._verify_against_working_memory(text)
+        if trusted:
+            verified = True
+        else:
+            verified = self._verify_against_working_memory(text)
         # 工作记忆里有用户原话但对不上 → 多半是模型转述而非原话，降级待确认；
         # 工作记忆为空时无从比对（null），维持原行为，不制造无谓的待确认。
         status = 'pending' if verified is False else 'active'
@@ -314,23 +340,28 @@ class MemoryEngine:
             result['note'] = ('最近的工作记忆里没有这句用户原话，已放进「未分组待确认」：'
                               '核对后点「保留这条」才会进入召回。')
         if self.settings.get('cross_check_on_write', True):
-            write_suspected = bool(self.settings.get('cross_check_mark_suspected', False))
-            # 一次写入只加载一遍候选，避免锚点 + 每条语义各扫一次全表。
-            candidates = self.store.cross_layer_candidates()
-            cross_hits = self._cross_check_manual_row(
-                'anchors', anchor, write_suspected=write_suspected,
-                candidates=candidates)
-            for semantic in result['semantics']:
-                semantic_id = semantic.get('id') if isinstance(semantic, dict) else None
-                if not semantic_id:
-                    continue
-                semantic_row = self.store.get_memory('semantics', semantic_id)
-                if semantic_row:
-                    cross_hits.extend(self._cross_check_manual_row(
-                        'semantics', semantic_row, write_suspected=write_suspected,
-                        candidates=candidates))
-            if cross_hits:
-                result['cross_conflicts'] = cross_hits
+            # 跨层对照是辅助功能：规则或候选加载抛异常不能带倒整笔写入。
+            try:
+                write_suspected = bool(self.settings.get(
+                    'cross_check_mark_suspected', False))
+                # 一次写入只加载一遍候选，避免锚点 + 每条语义各扫一次全表。
+                candidates = self.store.cross_layer_candidates()
+                cross_hits = self._cross_check_manual_row(
+                    'anchors', anchor, write_suspected=write_suspected,
+                    candidates=candidates)
+                for semantic in result['semantics']:
+                    semantic_id = semantic.get('id') if isinstance(semantic, dict) else None
+                    if not semantic_id:
+                        continue
+                    semantic_row = self.store.get_memory('semantics', semantic_id)
+                    if semantic_row:
+                        cross_hits.extend(self._cross_check_manual_row(
+                            'semantics', semantic_row, write_suspected=write_suspected,
+                            candidates=candidates))
+                if cross_hits:
+                    result['cross_conflicts'] = cross_hits
+            except Exception as exc:
+                _LOG.warning('写入后跨层对照失败，已保留已写入条目: %s', exc)
         return result
 
     def _create_hypothesis(self, user_text: str, *, ts: int, time_label: str,
@@ -404,6 +435,12 @@ class MemoryEngine:
     def _cross_row_text(row: dict[str, Any]) -> str:
         return str(row.get('summary') or row.get('content') or row.get('quote') or '')
 
+    @staticmethod
+    def _row_ts(row: dict[str, Any]) -> int:
+        """取条目时间：语义表没有 ts 列，回退 created_at / last_confirmed_at。"""
+        return int(row.get('ts') or row.get('created_at')
+                   or row.get('last_confirmed_at') or row.get('updated_at') or 0)
+
     def _cross_check_manual_row(self, table: str, row: dict[str, Any], *,
                                 write_suspected: bool,
                                 candidates: dict[str, Any] | None = None
@@ -422,7 +459,7 @@ class MemoryEngine:
             return []
         threshold = float(self.settings.get('cross_check_align_sim', 0.5))
         window_days = int(self.settings.get('cross_check_window_days', 180))
-        left_ts = int(row.get('ts') or 0)
+        left_ts = self._row_ts(row)
         candidates = candidates or self.store.cross_layer_candidates()
         hits: list[dict[str, Any]] = []
         refs: list[str] = []
@@ -433,7 +470,7 @@ class MemoryEngine:
                 continue
             hit = scoring.cross_conflict(
                 text, quote_text, threshold=threshold, window_days=window_days,
-                left_ts=left_ts, right_ts=int(quote.get('ts') or 0))
+                left_ts=left_ts, right_ts=self._row_ts(quote))
             if hit is None:
                 continue
             ref = f"{quote['_table']}:{quote['id']}|{quote_text[:80]}"
@@ -545,26 +582,57 @@ class MemoryEngine:
                     note=note, decided_by='user')
             return {'ok': True, 'decision': 'manual'}
         if decision == 'quote':
-            quote_text = ''
+            resolved: list[dict[str, Any]] = []
             for ref in refs:
-                quote_text = self._cross_ref_quote_text(ref)
-                if quote_text:
-                    break
-            if not quote_text:
+                table, ref_qid, snapshot = self._split_cross_ref(ref)
+                text = ''
+                ts = 0
+                live = False
+                if table == 'wm':
+                    try:
+                        turn_id = int(ref_qid)
+                    except (TypeError, ValueError):
+                        turn_id = -1
+                    for turn in self.store.recent_turns(50):
+                        if int(turn.get('id') or 0) == turn_id:
+                            text = str(turn.get('content') or '')
+                            ts = int(turn.get('ts') or 0)
+                            live = True
+                            break
+                else:
+                    target = self.store.get_memory(table, ref_qid)
+                    if target:
+                        text = str(target.get('quote') or target.get('content') or '')
+                        ts = self._row_ts(target)
+                        live = True
+                if not text:
+                    text = snapshot
+                if text:
+                    resolved.append({'ref': ref, 'text': text, 'ts': ts, 'live': live})
+            if not resolved:
                 return {'ok': False, 'reason': 'no_quote'}
+            # 优先采信时间最新的在册原话；原话行已删时才退回快照。
+            live_picks = sorted((r for r in resolved if r['live']),
+                                key=lambda r: -int(r['ts'] or 0))
+            picked = live_picks[0] if live_picks else resolved[0]
+            quote_text = picked['text']
             if scoring.is_hypothesis(quote_text):
                 # 角色扮演/假设台词不能被采信成正式事实。
                 return {'ok': False, 'reason': 'hypothesis_quote'}
             if not self.settings.get('enabled', True):
                 return {'ok': False, 'reason': 'disabled'}
-            # 先按原话写新登记条，成功后再归档旧条；新条继承旧条的固定状态。
+            # 先按原话写新登记条；trusted 跳过工作记忆窗口校验，避免早期原话
+            # 对不上而卡进待确认。新条没落成功或仍是 pending 时，不归档旧条。
             fresh = self.remember(quote_text, ts=int(time.time()),
-                                  pinned=bool(row.get('pinned')))
+                                  pinned=bool(row.get('pinned')), trusted=True)
             fresh_anchor = fresh.get('anchor') or {}
             new_id = fresh_anchor.get('id') if isinstance(fresh_anchor, dict) else ''
             if not new_id:
                 return {'ok': False, 'reason': 'remember_failed',
                         'skipped': fresh.get('skipped')}
+            fresh_row = self.store.get_memory('anchors', new_id)
+            if fresh_row is not None and fresh_row.get('status') != 'active':
+                return {'ok': False, 'reason': 'new_pending', 'new_id': new_id}
             self.store.set_memory_state(
                 ref_table, ref_id, status='archived',
                 action='resolve_cross_quote', allow_pending=True)
@@ -802,6 +870,9 @@ class MemoryEngine:
             kept_semantics = [item for item in semantics if not _is_sensitive(item, 'semantics')]
             redacted = (len(anchors) - len(kept_anchors)) + (len(semantics) - len(kept_semantics))
             anchors, semantics = kept_anchors, kept_semantics
+            # cross_refs 里带原话快照；脱敏导出时整体剥离内部台账字段。
+            for item in (*anchors, *semantics):
+                item.pop('cross_refs', None)
         anchors_truncated = len(anchors) > cap
         semantics_truncated = len(semantics) > cap
         window = self.settings.get('working_window')

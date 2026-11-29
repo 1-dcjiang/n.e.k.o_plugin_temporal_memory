@@ -252,24 +252,33 @@ def _query_tokens(query: str, limit: int = 24) -> list[str]:
 class MemoryStore:
     """一个 store 实例对应一个 sqlite 文件；线程安全由内部锁保证。"""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, readonly: bool = False) -> None:
         self.db_path = str(db_path)
+        self._readonly = readonly
         self._lock = threading.RLock()
-        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        if not readonly:
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._fts_mode = 'none'
         self._fts_secure_delete = False
         self._wal_mode_set = False
         self._tx_conn: sqlite3.Connection | None = None
         self._unique_index_skipped: list[str] = []
         self._unique_index_retry_at = 0.0
-        self.initialize()
-        if self._unique_index_skipped:
-            # 启动时已经试过一次；首次面板刷新不必立刻再全表扫一遍。
-            self._unique_index_retry_at = (
-                time.time() + self.UNIQUE_INDEX_RETRY_COOLDOWN)
+        if not readonly:
+            self.initialize()
+            if self._unique_index_skipped:
+                # 启动时已经试过一次；首次面板刷新不必立刻再全表扫一遍。
+                self._unique_index_retry_at = (
+                    time.time() + self.UNIQUE_INDEX_RETRY_COOLDOWN)
+
     # ---------------------------------------------------------------- 基础
 
     def _connect(self) -> sqlite3.Connection:
+        if self._readonly:
+            uri = Path(self.db_path).resolve().as_uri() + '?mode=ro'
+            conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=10)
+            conn.row_factory = sqlite3.Row
+            return conn
         conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=10)
         conn.row_factory = sqlite3.Row
         if not self._wal_mode_set:
@@ -655,6 +664,7 @@ class MemoryStore:
             if row is None:
                 return False
             conn.execute('DELETE FROM wm WHERE id=?', (turn_id,))
+            self._purge_cross_refs(conn, 'wm', turn_id)
             self._commit(conn)
         if purge_residue:
             self._purge_delete_residue()
@@ -924,6 +934,24 @@ class MemoryStore:
                         if not (isinstance(item, dict)
                                 and item.get('id') in memory_ids)
                     ]
+                    # 存活条目的撤销快照里，cross_refs 副本也要剔除被删引用。
+                    for item in filtered:
+                        if not isinstance(item, dict):
+                            continue
+                        raw_refs = item.get('cross_refs')
+                        if not raw_refs:
+                            continue
+                        if isinstance(raw_refs, str):
+                            try:
+                                raw_refs = json.loads(raw_refs or '[]')
+                            except (TypeError, ValueError):
+                                raw_refs = []
+                        kept_refs = [
+                            ref for ref in (raw_refs or [])
+                            if self._ref_target(ref)[1] not in memory_ids
+                        ]
+                        item['cross_refs'] = json.dumps(
+                            kept_refs, ensure_ascii=False)
                     changed = changed or len(filtered) != len(data)
                     data = filtered
                 kept.append(data)
@@ -983,6 +1011,7 @@ class MemoryStore:
             if clean_revisions:
                 self._purge_revision_refs(conn, anchor_id)
             self._purge_clarifications(conn, 'anchors', anchor_id)
+            self._purge_cross_refs(conn, 'anchors', anchor_id)
             conn.execute('DELETE FROM anchors WHERE id=?', (anchor_id,))
             self._commit(conn)
         if purge_residue:
@@ -1007,6 +1036,7 @@ class MemoryStore:
             if clean_revisions:
                 self._purge_revision_refs(conn, semantic_id)
             self._purge_clarifications(conn, 'semantics', semantic_id)
+            self._purge_cross_refs(conn, 'semantics', semantic_id)
             conn.execute('DELETE FROM semantics WHERE id=?', (semantic_id,))
             self._commit(conn)
         if purge_residue:
@@ -1561,13 +1591,16 @@ class MemoryStore:
         """登记层(manual)活跃行 + 原话层(chat_turn)活跃行 + 近期工作记忆。只读。
 
         已裁决（resolved/conflicting）的登记行不再作为待核对候选，避免重扫翻回。
+        按 created_at 倒序取，每表各留名额，避免满额后新语义再也不参与比对。
         """
         manual: list[dict[str, Any]] = []
         quotes: list[dict[str, Any]] = []
         with self._lock, self._session() as conn:
             for table in ('anchors', 'semantics'):
-                for row in conn.execute(
-                        f"SELECT * FROM {table} WHERE status IN ('active', 'pending')").fetchall():
+                rows = conn.execute(
+                    f"SELECT * FROM {table} WHERE status IN ('active', 'pending') "
+                    'ORDER BY created_at DESC, rowid DESC LIMIT 500').fetchall()
+                for row in rows:
                     item = dict(row)
                     item['_table'] = table
                     if item.get('source_kind') == 'manual':
@@ -1702,6 +1735,33 @@ class MemoryStore:
             'UPDATE clarifications SET quote_layer_id=\'\' '
             'WHERE quote_layer_table=? AND quote_layer_id=?',
             (table, memory_id))
+
+    @staticmethod
+    def _ref_target(ref: str) -> tuple[str, str]:
+        """拆 cross_refs 引用：`anchors:id|快照` / `semantics:id|快照` / `wm:id|快照`。"""
+        target_table, _, rest = str(ref).partition(':')
+        target_id, _, _ = rest.partition('|')
+        return target_table, target_id
+
+    def _purge_cross_refs(self, conn: sqlite3.Connection,
+                          table: str, memory_id: str) -> None:
+        """删除某条记忆/原话后，从其他 manual 行的 cross_refs 剔除对应引用，
+
+        避免被删原话的前 80 字快照继续留在台账、导出和召回上下文里。
+        """
+        for ref_table in ('anchors', 'semantics'):
+            rows = conn.execute(
+                f'SELECT id, cross_refs FROM {ref_table}').fetchall()
+            for row in rows:
+                refs = self._parse_cross_refs(row['cross_refs'])
+                kept = [
+                    ref for ref in refs
+                    if self._ref_target(ref) != (table, str(memory_id))
+                ]
+                if len(kept) != len(refs):
+                    conn.execute(
+                        f'UPDATE {ref_table} SET cross_refs=? WHERE id=?',
+                        (json.dumps(kept, ensure_ascii=False), row['id']))
 
     def _record_revision(self, conn: sqlite3.Connection, action: str,
                          before: list[dict[str, Any]], after: list[dict[str, Any]]) -> str:

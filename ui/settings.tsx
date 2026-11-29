@@ -343,6 +343,8 @@ export default function TemporalMemorySettings(
       decision,
       character: item.character ?? "",
     })
+    // 裁决后清掉只读扫描的本地候选，避免陈旧条目继续占在卡片里。
+    setCrossScan([])
   }
 
   async function scanCross() {

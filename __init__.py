@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -91,6 +92,20 @@ def _backup_has_sensitive(path: str) -> bool | None:
                             return True
                     elif is_sensitive_text(value):
                         return True
+            if 'cross_refs' in actual:
+                try:
+                    for (raw_refs,) in conn.execute(
+                            f'SELECT cross_refs FROM {table}'):
+                        try:
+                            refs = json.loads(raw_refs or '[]')
+                        except (TypeError, ValueError):
+                            refs = []
+                        for ref in refs:
+                            snapshot = str(ref).partition('|')[2]
+                            if snapshot and is_sensitive_text(snapshot):
+                                return True
+                except sqlite3.Error:
+                    return None
             if table == 'anchors' and 'emotion' in actual:
                 try:
                     if any(float(row[0] or 0.0) >= 0.75 for row in conn.execute(
@@ -787,23 +802,29 @@ class TemporalMemoryPlugin(NekoPluginBase):
     )
     async def cross_check_scan(self, character: str | None = None, **_):
         try:
+            character = character or None
             if character is not None:
                 engine = self._engines.get(character)
                 if engine is None:
                     return Err(SdkError('没有找到这个角色的记忆库'))
-                engines = [engine]
+                engine_pairs = [(character, engine)]
             else:
-                engines = list(self._engines.values())
+                engine_pairs = list(self._engines.items())
             reports = []
-            for engine in engines:
-                reports.append(await asyncio.to_thread(engine.cross_check_all))
+            candidates: list[dict[str, Any]] = []
+            for owner, engine in engine_pairs:
+                report = await asyncio.to_thread(engine.cross_check_all)
+                reports.append(report)
+                for candidate in report.get('candidates') or []:
+                    candidate['character'] = owner
+                    candidates.append(candidate)
             return Ok({
                 'ok': True,
                 'scanned_manual': sum(int(r.get('scanned_manual') or 0) for r in reports),
                 'scanned_quotes': sum(int(r.get('scanned_quotes') or 0) for r in reports),
                 'reported': sum(int(r.get('reported') or 0) for r in reports),
                 'write_suspected': bool(reports[0].get('write_suspected')) if reports else False,
-                'candidates': [c for r in reports for c in r.get('candidates') or []],
+                'candidates': candidates,
             })
         except Exception as exc:
             self.logger.warning('跨层扫描失败: %s', exc)
@@ -835,6 +856,7 @@ class TemporalMemoryPlugin(NekoPluginBase):
             return Err(SdkError('decision 必须是 manual / quote / both'))
         reason = ''
         try:
+            character = character or None
             if character is not None:
                 engine = self._engines.get(character)
                 if engine is None:
@@ -847,7 +869,10 @@ class TemporalMemoryPlugin(NekoPluginBase):
                     engine.resolve_cross, table, id, decision, note)
                 if result.get('ok'):
                     return Ok(result)
-                reason = str(result.get('reason') or '')
+                current = str(result.get('reason') or '')
+                # 多库遍历时保留最具体的失败原因，不被最后一个 not_found 覆盖。
+                if current != 'not_found' or not reason:
+                    reason = current
             if reason == 'quote_layer_readonly':
                 return Err(SdkError('原话证据层条目不可裁决'))
             if reason == 'no_quote':
@@ -858,6 +883,12 @@ class TemporalMemoryPlugin(NekoPluginBase):
                 return Err(SdkError('这条分歧已经裁决过，不能重复处理'))
             if reason == 'remember_failed':
                 return Err(SdkError('按原话生成新条目失败，旧条未归档'))
+            if reason == 'new_pending':
+                return Err(SdkError('新条目仍在待确认，旧条未归档，请在待确认区保留'))
+            if reason == 'disabled':
+                return Err(SdkError('记忆写入总开关已关闭，无法采信原话'))
+            if reason == 'bad_decision':
+                return Err(SdkError('裁决分支必须是 manual / quote / both'))
             return Err(SdkError('没有找到这条跨层分歧'))
         except Exception as exc:
             self.logger.warning('跨层裁决失败: %s', exc)
@@ -932,7 +963,7 @@ class TemporalMemoryPlugin(NekoPluginBase):
                 try:
                     if engine is None:
                         opened = await asyncio.to_thread(
-                            MemoryEngine, path, dict(self._settings))
+                            MemoryEngine, path, dict(self._settings), readonly=True)
                         engine = opened
                     one = await asyncio.to_thread(
                         engine.export, include_sensitive=bool(include_sensitive))
@@ -1193,7 +1224,7 @@ class TemporalMemoryPlugin(NekoPluginBase):
             try:
                 if engine is None:
                     opened = await asyncio.to_thread(
-                        MemoryEngine, path, dict(self._settings))
+                        MemoryEngine, path, dict(self._settings), readonly=True)
                     engine = opened
                 one = await asyncio.to_thread(engine.preview_sensitive)
             except Exception as exc:
