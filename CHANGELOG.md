@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.3（面板渲染崩溃修复）
+
+- **修复面板整页 TDZ 崩溃**：`crossScan` 本地扫描候选状态在 `crossItems` 派生语句之后才声明；服务端跨层候选为空时三元表达式走到空态分支读取 `crossScan`，触发 `Cannot access 'crossScan' before initialization`，`TemporalMemorySettings` 渲染失败、面板主体空白。把该 `useLocalState` 声明上移到派生读取之前，状态读取时序恢复正常。
+- **回归守卫**：`test_panel_state_declared_before_use` 静态扫描面板组件内每个 `useLocalState` 绑定，校验先声明后使用，防止同类 `const` 暂时性死区再次把面板打崩。
+- 测试：全量 `pytest` + `ruff check` 通过；本轮未改动 Python 行为、存储结构与默认配置。
+
 ## 0.7.2（A1897 深审修复）
 
 - **修复扫描候选缺角色库名**：批量扫描候选逐条携带所属角色；`resolve_cross` 收到空串角色按默认库处理，不再退化成遍历所有库；多库遍历保留首个非 `not_found` 的失败原因，`disabled` / `bad_decision` / `new_pending` / `already_decided` / `remember_failed` 等原因映射到明确提示。

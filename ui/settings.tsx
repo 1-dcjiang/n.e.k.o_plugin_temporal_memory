@@ -208,6 +208,9 @@ export default function TemporalMemorySettings(
   const orphanPendingTruncated = Boolean(props.state?.orphan_pending_truncated)
   const crossConflicts = props.state?.cross_conflicts || []
   const crossConflictsTruncated = Boolean(props.state?.cross_conflicts_truncated)
+  const [crossScan, setCrossScan] = props.useLocalState(
+    "crossScan", () => [] as Array<Record<string, unknown>>,
+  )
   const crossItems = (crossConflicts.length > 0
     ? crossConflicts
     : (crossScan as MemoryItem[]))
@@ -245,9 +248,6 @@ export default function TemporalMemorySettings(
   )
   const [crossModelAssist, setCrossModelAssist] = props.useLocalState(
     "crossModelAssist", () => Boolean(config.cross_check_model_assist ?? false),
-  )
-  const [crossScan, setCrossScan] = props.useLocalState(
-    "crossScan", () => [] as Array<Record<string, unknown>>,
   )
   const [openId, setOpenId] = props.useLocalState("openId", () => "")
   const [notice, setNotice] = props.useLocalState("notice", () => "")

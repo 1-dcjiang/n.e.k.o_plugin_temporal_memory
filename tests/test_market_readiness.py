@@ -132,6 +132,31 @@ def test_panel_has_no_hardcoded_chinese():
     assert not offenders, '面板里还有硬编码中文: ' + '; '.join(offenders)
 
 
+def test_panel_state_declared_before_use():
+    """useLocalState 绑定必须先声明后使用，避免 const TDZ 把面板整页渲染打崩。"""
+    lines = PANEL.read_text(encoding='utf-8').splitlines()
+    body_start = next(
+        index for index, line in enumerate(lines)
+        if line.startswith('export default function')
+    )
+    binding = re.compile(r'const \[(\w+),\s*\w+\]\s*=\s*props\.useLocalState')
+    for index, line in enumerate(lines):
+        match = binding.search(line)
+        if not match:
+            continue
+        var = match.group(1)
+        decl_line = index + 1
+        usage = re.compile(rf'\b{re.escape(var)}\b')
+        for use_index, use_line in enumerate(lines[body_start:], start=body_start):
+            if use_index + 1 == decl_line:
+                continue
+            if usage.search(use_line):
+                assert use_index + 1 >= decl_line, (
+                    f'{var} 在 L{use_index + 1} 被引用，声明却在 L{decl_line}（TDZ）'
+                )
+                break
+
+
 @pytest.mark.parametrize('key', [
     'plugin.description',
     'plugin.short_description',
