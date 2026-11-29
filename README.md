@@ -30,7 +30,12 @@ v0.4 的核心原则：
 - **召回内容当不可信数据**：整块包 `<memory_data untrusted>`，所有字段折行并转义；`remember` 默认不置顶，标签走白名单，写入按角色限速。
 - **容量可回收**：5000 条上限只统计有效和待确认；面板移除、到期休眠立刻释放名额，另有「清理旧记忆」永久删除全部已加载角色库中已移除超过 30 天或距最后一次确认超过 365 天且未固定的条目。召回只增加召回计数，**不刷新「最后确认时间」**，休眠倒计时只认确认和纠正。
 
-> 当前状态：v0.7.2 已发布 GitHub Release（Latest），源码提交 `446a805`。Verify 与 Release 工作流均成功；Release 资产 `temporal_memory.neko-plugin` 的 SHA256 为 `0b503bfd53d013d09c3f852e4a0b0753fb050d296ef7ee608ee7cf68eeb764c4`，`payload_hash_verified=True`（payload_hash `9cc1acb98a01e0a2c9c14302a11c86ee85d4105738a84c47ac3e2cb01780b0ef`，233850 字节）。全量 322 项（321 passed + 1 skipped），`ruff check` 通过。Market 已同步 v0.7.2（条目 170，版本 id 699，核验 passed），短描述与详情介绍已按本版口径更新。
+> 当前状态：v0.7.3 已发布 GitHub Release（Latest），源码提交 `4b7c34d`。Verify 与 Release 工作流均成功；Release 资产 `temporal_memory.neko-plugin` 的 SHA256 为 `b22dcf6a57b8d36d783c97cea17cc66466a782a2592b1f42ac0d7bd35970a45a`，`payload_hash_verified=True`（payload_hash `872646c8dd1d90d3150d9f4eb7714a8a209f9f1fa041995f502e4d614d976d89`，235050 字节）。全量 329 项（328 passed + 1 skipped），`ruff check` 通过。Market 已同步 v0.7.3（条目 170，版本 id 700，核验 passed），介绍口径沿用上一版。
+
+## v0.7.3 修复（面板渲染崩溃）
+
+- 修复 `crossScan` 本地扫描状态声明在 `crossItems` 派生读取之后造成的 const TDZ：跨层候选为空时面板整页渲染失败，状态声明上移到派生读取之前。
+- 新增面板 `useLocalState` 先声明后使用的静态回归守卫，防止同类暂时性死区再次把面板打崩。
 
 ## v0.7.2 修复（A1897 深审）
 

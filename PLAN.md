@@ -366,3 +366,11 @@
 - 边界（本轮未改）：槽位解析无缓存、大库比对开销；被删原话退化快照；旧语义残留可能再起冲突；启动统计同步 I/O；无角色上下文落唯一已加载库兜底。
 - 验收：`tests/test_review_a1897.py` 11 项；全量 322 项（321 passed + 1 skipped）；`ruff check` 通过。
 - 版本 0.7.2（已发布 GitHub Release `v0.7.2`，源码提交 `446a805`；Market 已同步，条目 170 版本 id 699、核验 passed，介绍已更新到 0.7.2 口径）。
+
+## 40. 面板渲染崩溃修复（0.7.3）
+
+- 根因：`crossScan` 本地扫描候选 `useLocalState` 声明在 `crossItems` 派生读取之后；服务端跨层候选为空时三元表达式走空态分支读取 `crossScan`，触发 const TDZ（`Cannot access 'crossScan' before initialization`），`TemporalMemorySettings` 整页渲染失败、面板空白。
+- 修复：把 `crossScan` 声明上移到派生读取之前；hooks 调用顺序不变，仍为无条件调用。
+- 回归守卫：`test_panel_state_declared_before_use` 静态扫描面板内每个 `useLocalState` 绑定，校验先声明后使用；扫描范围限定组件函数体，避免类型字段误报。
+- 验收：全量 329 项（328 passed + 1 skipped）；`ruff check` 通过；Verify 与 Release 工作流均成功。
+- 版本 0.7.3（已发布 GitHub Release `v0.7.3`，源码提交 `4b7c34d`；资产 SHA256 `b22dcf6a57b8d36d783c97cea17cc66466a782a2592b1f42ac0d7bd35970a45a`，payload_hash `872646c8dd1d90d3150d9f4eb7714a8a209f9f1fa041995f502e4d614d976d89`，235050 字节；Market 已同步，条目 170 版本 id 700、核验 passed）。
